@@ -165,3 +165,33 @@ export function detectCELOperators(expression: string): string[] {
 
 	return operators;
 }
+
+/**
+ * Redistributes weights evenly across N targets so the sum equals 1.0.
+ *
+ * Used when switching a routing rule's selection_strategy from `cheapest`
+ * (which ignores weights) back to `weighted` (which requires sum-to-1):
+ * leftover post-switch weights — typically the persistence-layer default
+ * of 1 each — would fail the sum-to-1 invariant on save. Even redistribution
+ * keeps the user's first save working without forcing manual cleanup.
+ *
+ * Each target receives `1/N` rounded to 4 decimals, with any rounding
+ * remainder absorbed by the last target so the sum is exactly 1.0 within
+ * the validator's 0.001 tolerance.
+ *
+ * @param count - number of targets to distribute weight across
+ * @returns array of N weights summing to 1.0; empty array when count <= 0
+ */
+export function redistributeWeightsEvenly(count: number): number[] {
+	if (count <= 0) {
+		return [];
+	}
+	if (count === 1) {
+		return [1];
+	}
+	const even = parseFloat((1 / count).toFixed(4));
+	const remainder = parseFloat((1 - even * (count - 1)).toFixed(4));
+	const out: number[] = new Array(count).fill(even);
+	out[count - 1] = remainder;
+	return out;
+}

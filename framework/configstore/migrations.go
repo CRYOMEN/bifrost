@@ -632,6 +632,12 @@ func triggerMigrations(ctx context.Context, db *gorm.DB) error {
 	if err := migrationAddAllowPerRequestRawOverrideColumn(ctx, db); err != nil {
 		return err
 	}
+	if err := migrationAddPricingOverrideFormulaCELColumn(ctx, db); err != nil {
+		return err
+	}
+	if err := migrationAddRoutingSelectionStrategyAndPriority(ctx, db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -705,6 +711,85 @@ func migrationAddStoreRawRequestResponseColumn(ctx context.Context, db *gorm.DB)
 	err := m.Migrate()
 	if err != nil {
 		return fmt.Errorf("error while running add store raw request response column migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationAddRoutingSelectionStrategyAndPriority adds two columns introduced
+// for cost-based routing: routing_rules.selection_strategy controls whether a
+// rule picks targets by weight (legacy) or by lowest predicted cost; and
+// routing_targets.priority is a tie-breaker for the cheapest strategy. Both
+// have safe defaults so existing rules keep their behavior unchanged.
+func migrationAddRoutingSelectionStrategyAndPriority(ctx context.Context, db *gorm.DB) error {
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: "add_routing_selection_strategy_and_priority",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			migrator := tx.Migrator()
+			if !migrator.HasColumn(&tables.TableRoutingRule{}, "selection_strategy") {
+				if err := migrator.AddColumn(&tables.TableRoutingRule{}, "selection_strategy"); err != nil {
+					return err
+				}
+			}
+			if !migrator.HasColumn(&tables.TableRoutingTarget{}, "priority") {
+				if err := migrator.AddColumn(&tables.TableRoutingTarget{}, "priority"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			migrator := tx.Migrator()
+			if migrator.HasColumn(&tables.TableRoutingTarget{}, "priority") {
+				if err := migrator.DropColumn(&tables.TableRoutingTarget{}, "priority"); err != nil {
+					return err
+				}
+			}
+			if migrator.HasColumn(&tables.TableRoutingRule{}, "selection_strategy") {
+				if err := migrator.DropColumn(&tables.TableRoutingRule{}, "selection_strategy"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running add routing selection_strategy and priority migration: %s", err.Error())
+	}
+	return nil
+}
+
+// migrationAddPricingOverrideFormulaCELColumn adds the formula_cel TEXT column
+// to governance_pricing_overrides. The column is nullable so existing rows
+// keep their numeric-patch behavior unchanged; rows with a non-null formula
+// take the CEL formula path during cost calculation.
+func migrationAddPricingOverrideFormulaCELColumn(ctx context.Context, db *gorm.DB) error {
+	m := migrator.New(db, migrator.DefaultOptions, []*migrator.Migration{{
+		ID: "add_pricing_override_formula_cel_column",
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			migrator := tx.Migrator()
+			if !migrator.HasColumn(&tables.TablePricingOverride{}, "formula_cel") {
+				if err := migrator.AddColumn(&tables.TablePricingOverride{}, "formula_cel"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			migrator := tx.Migrator()
+			if migrator.HasColumn(&tables.TablePricingOverride{}, "formula_cel") {
+				if err := migrator.DropColumn(&tables.TablePricingOverride{}, "formula_cel"); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while running add pricing override formula_cel column migration: %s", err.Error())
 	}
 	return nil
 }

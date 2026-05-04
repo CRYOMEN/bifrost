@@ -103,6 +103,127 @@ With this configuration:
 - Request for `claude-3-sonnet` → Routed to Anthropic (Model Catalog shows Anthropic supports this)
 - Request for `gpt-4o` will NOT route to Anthropic (Model Catalog shows Anthropic doesn't support OpenAI models)
 
+## Cost-Based Selection
+
+When the same logical model is available from multiple providers — say `seedance-2.0` via BytePlus direct, reseller A, and reseller B — Bifrost can pick the cheapest provider per request based on a [pricing formula](../../providers/pricing-formulas) attached to each provider's pricing override.
+
+This is the `cheapest` selection strategy on a routing rule: targets are still defined the usual way, but instead of weighted random selection, Bifrost evaluates each target's pricing formula against the current request and picks the lowest predicted cost.
+
+**When to use:**
+- Multiple providers offering the same model with different pricing structures
+- Pricing depends on request shape (resolution, duration, reference counts) so a static weight wouldn't help
+- You're OK with letting cost drive the choice (vs. quality, latency, or rate-limit headroom)
+
+**How it works:**
+
+```mermaid
+graph TB
+    R[Request matches rule's CEL] --> E[Extract pricing variables from body]
+    E --> T1[Eval formula for target 1]
+    E --> T2[Eval formula for target 2]
+    E --> T3[Eval formula for target 3]
+    T1 --> S[Sort by cost asc]
+    T2 --> S
+    T3 --> S
+    S --> P{Tie?}
+    P -->|No| W[Cheapest wins]
+    P -->|Yes| TB[Tie-break by Priority asc]
+    TB --> W
+    W --> D[Routing decision]
+```
+
+For each target:
+1. Bifrost looks up the pricing override for `(target.provider, target.model, request_type)` using the same scope chain as cost calculation.
+2. The override's `formula_cel` evaluates against the request body's pricing variables.
+3. If the formula errors or no override is found, the target is **silently skipped** (logged as warning). Production setups should attach formulas to every cheapest-strategy target.
+
+If two targets evaluate to the same cost, the tie is broken by `target.priority` (lower wins). If all targets fail estimation, the rule yields no decision and downstream default routing applies.
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+
+1. Create or edit a routing rule
+2. Set **Selection Strategy** to `Cheapest`
+3. Add targets — each target needs a pricing override with `formula_cel` set (see [Pricing Formulas](../../providers/pricing-formulas))
+4. Optionally set **Priority** per target as a tie-breaker (lower wins)
+5. Save
+
+![Routing Rule with Cheapest Strategy](../../media/ui-routing-rule-cheapest-strategy.png)
+
+Weight inputs are hidden when the strategy is `cheapest` — weights are ignored on this path.
+
+</Tab>
+<Tab title="API">
+
+```bash
+curl -X POST http://localhost:8080/api/governance/routing-rules \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Cheapest Seedance provider",
+    "cel_expression": "model == '\''seedance-2.0'\''",
+    "selection_strategy": "cheapest",
+    "targets": [
+      {"provider": "byteplus_direct", "model": "seedance-2.0", "weight": 0, "priority": 0},
+      {"provider": "reseller_a", "model": "seedance-2.0", "weight": 0, "priority": 1},
+      {"provider": "reseller_b", "model": "seedance-2.0", "weight": 0, "priority": 2}
+    ],
+    "scope": "global",
+    "priority": 0,
+    "enabled": true
+  }'
+```
+
+Each target's pricing override must already have `formula_cel` set, scoped appropriately for the target's provider/model. See [Pricing Formulas](../../providers/pricing-formulas) for authoring details.
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "governance": {
+    "routing_rules": [
+      {
+        "id": "seedance-cheapest",
+        "name": "Cheapest Seedance provider",
+        "cel_expression": "model == 'seedance-2.0'",
+        "selection_strategy": "cheapest",
+        "targets": [
+          {"provider": "byteplus_direct", "model": "seedance-2.0", "weight": 0, "priority": 0},
+          {"provider": "reseller_a", "model": "seedance-2.0", "weight": 0, "priority": 1},
+          {"provider": "reseller_b", "model": "seedance-2.0", "weight": 0, "priority": 2}
+        ],
+        "scope": "global",
+        "priority": 0,
+        "enabled": true
+      }
+    ]
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `selection_strategy` | string | No | `weighted` (default — legacy weighted random) or `cheapest` (formula-driven). |
+| `targets[].priority` | integer | No | Tie-breaker for `cheapest` strategy when two targets produce equal costs. Lower wins. Ignored under `weighted`. |
+
+</Tab>
+</Tabs>
+
+**Trace output:** when a `cheapest` rule fires, the routing engine emits a per-candidate cost trace under the `cost-formula` engine label, plus a summary line for the winner. Visible in routing logs:
+
+```
+Rule 'Cheapest Seedance provider' candidate byteplus_direct/seedance-2.0 estimated cost=0.750000
+Rule 'Cheapest Seedance provider' candidate reseller_a/seedance-2.0 estimated cost=1.250000
+Rule 'Cheapest Seedance provider' candidate reseller_b/seedance-2.0 estimated cost=0.900000
+Rule 'Cheapest Seedance provider' chose byteplus_direct/seedance-2.0 (cost=0.750000) — cheapest of 3 candidates
+```
+
+<Note>
+Cheapest selection requires the routing engine to have access to the model catalog (it does in production by default). Tests and embedded SDK setups must wire `*modelcatalog.ModelCatalog` into `NewRoutingEngine` for the strategy to function.
+</Note>
+
+---
+
 ## Automatic Fallbacks
 
 When multiple providers are configured on a Virtual Key, Bifrost automatically creates fallback chains for resilience. This feature provides automatic failover without manual intervention.

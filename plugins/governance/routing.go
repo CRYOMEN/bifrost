@@ -4,12 +4,23 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/routing"
+)
+
+// SelectionStrategy values for TableRoutingRule.SelectionStrategy. Re-exported
+// from framework/routing so callers within the governance plugin don't need a
+// second import for the same constants.
+const (
+	SelectionStrategyWeighted = routing.SelectionStrategyWeighted
+	SelectionStrategyCheapest = routing.SelectionStrategyCheapest
 )
 
 // DefaultRoutingChainMaxDepth is the default maximum depth for routing rule chain evaluation.
@@ -42,17 +53,21 @@ type RoutingContext struct {
 	Fallbacks                []string                           // Fallback chain: ["provider/model", ...]
 	Headers                  map[string]string                  // Request headers for dynamic routing
 	QueryParams              map[string]string                  // Query parameters for dynamic routing
+	Body                     map[string]any                     // Decoded request body for cost-formula extraction (cheapest strategy only); may be nil
 	BudgetAndRateLimitStatus *BudgetAndRateLimitStatus          // Budget and rate limit status by provider/model
 }
 
 type RoutingEngine struct {
 	store         GovernanceStore
 	logger        schemas.Logger
-	chainMaxDepth *int // pointer to live config value; changes are reflected immediately
+	chainMaxDepth *int                       // pointer to live config value; changes are reflected immediately
+	modelCatalog  *modelcatalog.ModelCatalog // optional; required for the "cheapest" selection strategy
 }
 
-// NewRoutingEngine creates a new RoutingEngine
-func NewRoutingEngine(store GovernanceStore, logger schemas.Logger, chainMaxDepth *int) (*RoutingEngine, error) {
+// NewRoutingEngine creates a new RoutingEngine. modelCatalog may be nil; rules
+// using the "cheapest" selection strategy require a non-nil catalog and will
+// fail to select a target when one is not configured.
+func NewRoutingEngine(store GovernanceStore, logger schemas.Logger, chainMaxDepth *int, modelCatalog *modelcatalog.ModelCatalog) (*RoutingEngine, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store cannot be nil")
 	}
@@ -70,6 +85,7 @@ func NewRoutingEngine(store GovernanceStore, logger schemas.Logger, chainMaxDept
 		store:         store,
 		logger:        logger,
 		chainMaxDepth: chainMaxDepth,
+		modelCatalog:  modelCatalog,
 	}, nil
 }
 
@@ -202,11 +218,25 @@ func (re *RoutingEngine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routi
 					continue
 				}
 
-				target, ok := selectWeightedTarget(rule.Targets)
-				if !ok {
-					re.logger.Debug("[RoutingEngine] Rule %s matched but has no valid targets (empty list or all-negative weights), skipping — note: all-zero weights use uniform selection and would not reach here", rule.Name)
-					ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelError, fmt.Sprintf("Rule '%s' [%s] → matched but no valid targets (empty or all-negative weights), skipping", rule.Name, rule.CelExpression))
-					continue
+				var target configstoreTables.TableRoutingTarget
+				var targetCost float64
+				var ok bool
+				switch rule.SelectionStrategy {
+				case SelectionStrategyCheapest:
+					target, targetCost, ok = re.selectCheapestTarget(ctx, rule, &iterCtx, currentProvider, currentModel)
+					if !ok {
+						re.logger.Debug("[RoutingEngine] Rule %s (cheapest) matched but produced no priceable targets, skipping", rule.Name)
+						ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelWarn, fmt.Sprintf("Rule '%s' [%s] → matched but cheapest selector produced no decision", rule.Name, rule.CelExpression))
+						continue
+					}
+					schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineCostFormula)
+				default:
+					target, ok = selectWeightedTarget(rule.Targets)
+					if !ok {
+						re.logger.Debug("[RoutingEngine] Rule %s matched but has no valid targets (empty list or all-negative weights), skipping — note: all-zero weights use uniform selection and would not reach here", rule.Name)
+						ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelError, fmt.Sprintf("Rule '%s' [%s] → matched but no valid targets (empty or all-negative weights), skipping", rule.Name, rule.CelExpression))
+						continue
+					}
 				}
 
 				provider := string(currentProvider)
@@ -233,7 +263,14 @@ func (re *RoutingEngine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routi
 					MatchedRuleName: rule.Name,
 				}
 				matchedRule = rule
-				matchedTargetWeight = target.Weight
+				if rule.SelectionStrategy == SelectionStrategyCheapest {
+					// Reuse the matchedTargetWeight slot to surface the picked
+					// target's predicted cost for the trace line below; weight
+					// is meaningless for the cheapest path.
+					matchedTargetWeight = targetCost
+				} else {
+					matchedTargetWeight = target.Weight
+				}
 				break outerLoop
 			}
 		}
@@ -252,8 +289,14 @@ func (re *RoutingEngine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routi
 		if matchedRule.ChainRule {
 			chainSuffix = " [chain_rule=true, continuing]"
 		}
-		re.logger.Debug("[RoutingEngine] Rule matched! Selected target (weight=%.2f): provider=%s, model=%s, fallbacks=%v%s", matchedTargetWeight, stepDecision.Provider, stepDecision.Model, stepDecision.Fallbacks, chainSuffix)
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, fmt.Sprintf("Rule '%s' [%s] → matched, selected target (weight=%.2f): provider=%s, model=%s, fallbacks=%v%s", matchedRule.Name, matchedRule.CelExpression, matchedTargetWeight, stepDecision.Provider, stepDecision.Model, stepDecision.Fallbacks, chainSuffix))
+		// Trace label varies by selection strategy: weight for the legacy
+		// weighted random path, predicted cost for the cheapest path.
+		selectorLabel := fmt.Sprintf("weight=%.2f", matchedTargetWeight)
+		if matchedRule.SelectionStrategy == SelectionStrategyCheapest {
+			selectorLabel = fmt.Sprintf("cost=%.6f", matchedTargetWeight)
+		}
+		re.logger.Debug("[RoutingEngine] Rule matched! Selected target (%s): provider=%s, model=%s, fallbacks=%v%s", selectorLabel, stepDecision.Provider, stepDecision.Model, stepDecision.Fallbacks, chainSuffix)
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, fmt.Sprintf("Rule '%s' [%s] → matched, selected target (%s): provider=%s, model=%s, fallbacks=%v%s", matchedRule.Name, matchedRule.CelExpression, selectorLabel, stepDecision.Provider, stepDecision.Model, stepDecision.Fallbacks, chainSuffix))
 
 		// TERMINATION 2: Rule is terminal (chain_rule=false, the default).
 		if !matchedRule.ChainRule {
@@ -272,6 +315,113 @@ func (re *RoutingEngine) EvaluateRoutingRules(ctx *schemas.BifrostContext, routi
 		re.logger.Debug("[RoutingEngine] No routing rule matched, using default routing")
 	}
 	return finalDecision, nil
+}
+
+// selectCheapestTarget evaluates each routing target's pricing formula against
+// the current request and returns the target with the lowest predicted cost.
+// Targets that fail estimation (no override, no formula, eval error) are
+// skipped with a warn log; admins relying on the cheapest strategy are
+// expected to attach formulas to every candidate. When two targets evaluate
+// to the same cost, the one with the lower Priority value wins.
+//
+// Returns:
+//   - the picked target and its predicted cost
+//   - ok=false when there are no valid candidates (all targets failed
+//     estimation, the model catalog isn't wired, or the rule has no targets)
+func (re *RoutingEngine) selectCheapestTarget(
+	bfCtx *schemas.BifrostContext,
+	rule *configstoreTables.TableRoutingRule,
+	routingCtx *RoutingContext,
+	currentProvider schemas.ModelProvider,
+	currentModel string,
+) (configstoreTables.TableRoutingTarget, float64, bool) {
+	if re.modelCatalog == nil {
+		re.logger.Warn("[RoutingEngine] Rule %s uses cheapest strategy but no model catalog is wired into the routing engine", rule.Name)
+		bfCtx.AppendRoutingEngineLog(schemas.RoutingEngineCostFormula, schemas.LogLevelError,
+			fmt.Sprintf("Rule '%s' uses 'cheapest' strategy but model catalog is not wired into routing engine", rule.Name))
+		return configstoreTables.TableRoutingTarget{}, 0, false
+	}
+	if len(rule.Targets) == 0 {
+		return configstoreTables.TableRoutingTarget{}, 0, false
+	}
+
+	requestType := schemas.RequestType(routingCtx.RequestType)
+
+	type scored struct {
+		target   configstoreTables.TableRoutingTarget
+		provider string
+		model    string
+		cost     float64
+	}
+	var winners []scored
+
+	for _, t := range rule.Targets {
+		// Resolve concrete (provider, model) for this candidate; nil target
+		// fields fall back to the incoming request's values.
+		provider := string(currentProvider)
+		if t.Provider != nil && *t.Provider != "" {
+			provider = *t.Provider
+		}
+		model := currentModel
+		if t.Model != nil && *t.Model != "" {
+			model = *t.Model
+		}
+
+		// Build estimate input from the request body. When the body is unset
+		// (e.g. SDK callers that haven't materialized one), the input still
+		// carries provider/model/request_type so constant-formula candidates
+		// can be priced.
+		var input *modelcatalog.EstimateInput
+		if routingCtx.Body != nil {
+			extracted, err := re.modelCatalog.ExtractEstimateInputFromBody(routingCtx.Body, requestType, provider, model)
+			if err != nil {
+				re.logger.Debug("[RoutingEngine] Rule %s candidate %s/%s skipped: body extraction failed: %v", rule.Name, provider, model, err)
+				bfCtx.AppendRoutingEngineLog(schemas.RoutingEngineCostFormula, schemas.LogLevelWarn,
+					fmt.Sprintf("Rule '%s' candidate %s/%s skipped: body extraction failed: %v", rule.Name, provider, model, err))
+				continue
+			}
+			input = extracted
+		} else {
+			input = &modelcatalog.EstimateInput{Provider: provider, Model: model, RequestType: requestType}
+		}
+
+		scopes := modelcatalog.PricingLookupScopesFromContext(bfCtx, provider)
+		if scopes == nil {
+			scopes = &modelcatalog.PricingLookupScopes{Provider: provider}
+		}
+
+		cost, err := re.modelCatalog.EstimateCost(input, *scopes)
+		if err != nil {
+			re.logger.Debug("[RoutingEngine] Rule %s candidate %s/%s skipped: %v", rule.Name, provider, model, err)
+			bfCtx.AppendRoutingEngineLog(schemas.RoutingEngineCostFormula, schemas.LogLevelWarn,
+				fmt.Sprintf("Rule '%s' candidate %s/%s skipped: %v", rule.Name, provider, model, err))
+			continue
+		}
+		winners = append(winners, scored{target: t, provider: provider, model: model, cost: cost})
+		bfCtx.AppendRoutingEngineLog(schemas.RoutingEngineCostFormula, schemas.LogLevelInfo,
+			fmt.Sprintf("Rule '%s' candidate %s/%s estimated cost=%.6f", rule.Name, provider, model, cost))
+	}
+
+	if len(winners) == 0 {
+		bfCtx.AppendRoutingEngineLog(schemas.RoutingEngineCostFormula, schemas.LogLevelError,
+			fmt.Sprintf("Rule '%s' produced no priceable candidates; rule yields no decision", rule.Name))
+		return configstoreTables.TableRoutingTarget{}, 0, false
+	}
+
+	// Stable sort by (cost asc, Priority asc) — cheapest wins, ties broken by
+	// administrator-set target priority.
+	sort.SliceStable(winners, func(i, j int) bool {
+		if winners[i].cost != winners[j].cost {
+			return winners[i].cost < winners[j].cost
+		}
+		return winners[i].target.Priority < winners[j].target.Priority
+	})
+
+	chosen := winners[0]
+	bfCtx.AppendRoutingEngineLog(schemas.RoutingEngineCostFormula, schemas.LogLevelInfo,
+		fmt.Sprintf("Rule '%s' chose %s/%s (cost=%.6f) — cheapest of %d candidates",
+			rule.Name, chosen.provider, chosen.model, chosen.cost, len(winners)))
+	return chosen.target, chosen.cost, true
 }
 
 // selectWeightedTarget picks one target from the slice using weighted random selection.

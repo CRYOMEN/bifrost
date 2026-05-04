@@ -18,7 +18,16 @@ type TableRoutingRule struct {
 	Enabled       bool   `gorm:"not null;default:true" json:"enabled"`
 	CelExpression string `gorm:"type:text;not null" json:"cel_expression"`
 
+	// SelectionStrategy controls how a single target is chosen among Targets when
+	// the rule's CelExpression matches. "weighted" (default) preserves the legacy
+	// weighted-random behavior; "cheapest" evaluates each target's pricing
+	// formula against the request and picks the lowest cost (with target.Priority
+	// as a tie-breaker).
+	SelectionStrategy string `gorm:"type:varchar(50);not null;default:'weighted';column:selection_strategy" json:"selection_strategy"`
+
 	// Routing Targets (output) — 1:many relationship; weights must sum to 1
+	// when SelectionStrategy="weighted". Weights are ignored when
+	// SelectionStrategy="cheapest".
 	Targets []TableRoutingTarget `gorm:"foreignKey:RuleID;constraint:OnDelete:CASCADE" json:"targets"`
 
 	Fallbacks       *string  `gorm:"type:text" json:"-"`           // JSON array of fallback chains
@@ -93,7 +102,11 @@ type TableRoutingTarget struct {
 	Model           *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config" json:"model,omitempty"`    // nil = use incoming model
 	KeyID           *string `gorm:"type:varchar(255);uniqueIndex:idx_routing_target_config" json:"key_id,omitempty"`   // persisted key pin
 	ProviderKeyName *string `gorm:"-" json:"provider_key_name,omitempty"`                                               // config-only alias; resolved to key_id during load
-	Weight          float64 `gorm:"not null;default:1" json:"weight"`                                                  // must sum to 1 across all targets in a rule
+	Weight          float64 `gorm:"not null;default:1" json:"weight"`                                                  // must sum to 1 across all targets in a rule (weighted strategy only)
+	// Priority is a tie-breaker for the cheapest selection strategy: when two
+	// targets evaluate to the same cost, the one with the lower Priority wins.
+	// Ignored by the weighted strategy.
+	Priority int `gorm:"not null;default:0;column:priority" json:"priority"`
 }
 
 // TableName for TableRoutingTarget

@@ -13,6 +13,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog/tokenizer"
 )
 
 type ModelCatalog struct {
@@ -60,6 +61,12 @@ type ModelCatalog struct {
 	wg         sync.WaitGroup
 	syncCtx    context.Context
 	syncCancel context.CancelFunc
+
+	// tokenizer estimates prompt token counts during pre-request cost
+	// estimation. The default is a composite tiktoken+chars/4 estimator,
+	// which covers OpenAI-family models accurately and falls back gracefully
+	// for everything else. Tests can replace this field directly.
+	tokenizer tokenizer.Estimator
 }
 
 // Init initializes the model catalog
@@ -92,6 +99,7 @@ func Init(ctx context.Context, config *Config, configStore configstore.ConfigSto
 		supportedParams:        make(map[string][]string),
 		done:                   make(chan struct{}),
 		distributedLockManager: configstore.NewDistributedLockManager(configStore, logger, configstore.WithDefaultTTL(30*time.Second)),
+		tokenizer:              tokenizer.Default(),
 	}
 
 	// Initialize syncCtx early so background startup goroutines can use it and
@@ -462,5 +470,6 @@ func NewTestCatalog(baseModelIndex map[string]string) *ModelCatalog {
 		supportedResponseTypes: make(map[string][]string),
 		supportedParams:        make(map[string][]string),
 		done:                   make(chan struct{}),
+		tokenizer:              tokenizer.Default(),
 	}
 }

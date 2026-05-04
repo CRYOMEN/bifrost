@@ -6,6 +6,15 @@ import (
 	"strings"
 )
 
+// SelectionStrategy values for TableRoutingRule.SelectionStrategy. Shared
+// across the governance plugin (which executes the strategy) and HTTP
+// handlers (which validate admin input) so both sides agree on the wire
+// vocabulary.
+const (
+	SelectionStrategyWeighted = "weighted"
+	SelectionStrategyCheapest = "cheapest"
+)
+
 // headerKeyPattern matches header map access patterns like headers["X-Api-Key"] or headers['X-Api-Key']
 var headerKeyPattern = regexp.MustCompile(`headers\[["']([^"']+)["']\]`)
 

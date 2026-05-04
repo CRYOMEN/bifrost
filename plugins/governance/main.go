@@ -206,7 +206,7 @@ func Init(
 	}
 
 	// 5. Routing engine (dynamically routing requests based on routing rules)
-	engine, err := NewRoutingEngine(governanceStore, logger, routingChainMaxDepth)
+	engine, err := NewRoutingEngine(governanceStore, logger, routingChainMaxDepth, modelCatalog)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
 	}
@@ -284,7 +284,7 @@ func InitFromStore(
 	}
 	resolver := NewBudgetResolver(governanceStore, modelCatalog, logger, inMemoryStore)
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
-	engine, err := NewRoutingEngine(governanceStore, logger, routingChainMaxDepth)
+	engine, err := NewRoutingEngine(governanceStore, logger, routingChainMaxDepth, modelCatalog)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
 	}
@@ -895,6 +895,7 @@ func (p *GovernancePlugin) applyRoutingRules(ctx *schemas.BifrostContext, req *s
 		RequestType:              requestType,
 		Headers:                  req.Headers,
 		QueryParams:              req.Query,
+		Body:                     body,
 		BudgetAndRateLimitStatus: p.store.GetBudgetAndRateLimitStatus(ctx, model, provider, virtualKey, nil, nil, nil),
 	}
 

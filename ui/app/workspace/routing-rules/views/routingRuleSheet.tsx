@@ -26,8 +26,11 @@ import {
 	RoutingRule,
 	RoutingRuleFormData,
 	RoutingTargetFormData,
+	SELECTION_STRATEGY_OPTIONS,
+	SelectionStrategy,
 } from "@/lib/types/routingRules";
 import { validateRateLimitAndBudgetRules, validateRoutingRules } from "@/lib/utils/celConverterRouting";
+import { redistributeWeightsEvenly } from "@/lib/utils/routingRules";
 import { normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
 import { Plus, Save, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
@@ -93,6 +96,7 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 	const scope = watch("scope");
 	const scopeId = watch("scope_id");
 	const fallbacks = watch("fallbacks");
+	const selectionStrategy = watch("selection_strategy") ?? "weighted";
 
 	// Get available providers from configured providers, plus any provider already
 	// referenced by the current targets, existing rules' targets, or rules' fallbacks
@@ -113,6 +117,7 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 			setValue("name", editingRule.name);
 			setValue("description", editingRule.description);
 			setValue("cel_expression", editingRule.cel_expression);
+			setValue("selection_strategy", editingRule.selection_strategy ?? "weighted");
 			setValue("fallbacks", editingRule.fallbacks || []);
 			setValue("scope", editingRule.scope);
 			setValue("scope_id", editingRule.scope_id || "");
@@ -127,6 +132,7 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 						model: t.model || "",
 						key_id: t.key_id || "",
 						weight: t.weight,
+						priority: t.priority ?? 0,
 					})),
 				);
 			} else {
@@ -178,15 +184,19 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 			toast.error("At least one routing target is required");
 			return;
 		}
-		for (const t of targets) {
-			if (t.weight <= 0) {
-				toast.error("Each target weight must be greater than 0");
+		// Weight validation only applies to the weighted strategy. Cheapest
+		// uses formulas to pick targets and ignores weights entirely.
+		if (data.selection_strategy === "weighted") {
+			for (const t of targets) {
+				if (t.weight <= 0) {
+					toast.error("Each target weight must be greater than 0");
+					return;
+				}
+			}
+			if (Math.abs(totalWeight - 1) > 0.001) {
+				toast.error(`Target weights must sum to 1, current total: ${totalWeight.toFixed(4)}`);
 				return;
 			}
-		}
-		if (Math.abs(totalWeight - 1) > 0.001) {
-			toast.error(`Target weights must sum to 1, current total: ${totalWeight.toFixed(4)}`);
-			return;
 		}
 
 		// Validate regex patterns in routing rules
@@ -213,11 +223,13 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 			name: data.name,
 			description: data.description,
 			cel_expression: data.cel_expression,
-			targets: targets.map(({ provider, model, key_id, weight }) => ({
+			selection_strategy: data.selection_strategy,
+			targets: targets.map(({ provider, model, key_id, weight, priority }) => ({
 				provider: provider || undefined,
 				model: model || undefined,
 				key_id: key_id || undefined,
 				weight,
+				priority,
 			})),
 			fallbacks: validFallbacks,
 			scope: data.scope,
@@ -432,13 +444,51 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 
 						<Separator />
 
+						{/* Selection strategy */}
+						<div className="space-y-2">
+							<Label htmlFor="routing-rule-selection-strategy-select">Selection Strategy</Label>
+							<Select
+								value={selectionStrategy}
+								onValueChange={(v) => {
+									const next = v as SelectionStrategy;
+									setValue("selection_strategy", next, { shouldDirty: true });
+									// Switching to weighted from another strategy leaves weights at whatever
+									// the persistence layer defaulted to (commonly 1 each), which fails the
+									// sum-to-1 invariant. Auto-redistribute evenly so users don't see a
+									// validation error immediately after the swap.
+									if (next === "weighted" && targets.length > 0) {
+										const fresh = redistributeWeightsEvenly(targets.length);
+										setTargets((prev) =>
+											prev.map((t, i) => ({ ...t, weight: fresh[i] ?? t.weight })),
+										);
+									}
+								}}
+							>
+								<SelectTrigger id="routing-rule-selection-strategy-select" data-testid="routing-rule-selection-strategy-select">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									{SELECTION_STRATEGY_OPTIONS.map((opt) => (
+										<SelectItem key={opt.value} value={opt.value}>
+											{opt.label}
+										</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
+							<p className="text-muted-foreground text-xs">
+								{SELECTION_STRATEGY_OPTIONS.find((o) => o.value === selectionStrategy)?.description}
+							</p>
+						</div>
+
 						{/* Routing Targets */}
 						<div className="space-y-3">
 							<div className="flex items-center justify-between">
 								<div>
 									<Label>Routing Targets</Label>
 									<p className="text-muted-foreground mt-0.5 text-xs">
-										Weights must sum to 1. Leave provider or model empty to use the incoming request value.
+										{selectionStrategy === "cheapest"
+											? "Cheapest strategy: each target's pricing override formula determines selection. Priority breaks cost ties (lower wins)."
+											: "Weights must sum to 1. Leave provider or model empty to use the incoming request value."}
 									</p>
 								</div>
 								<Button
@@ -465,17 +515,20 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 										showRemove={targets.length > 1}
 										onUpdate={updateTarget}
 										onRemove={removeTarget}
+										strategy={selectionStrategy}
 									/>
 								))}
 							</div>
 
-							{/* Weight sum indicator */}
-							<div
-								className={`flex items-center justify-end gap-2 text-xs font-medium ${Math.abs(totalWeight - 1) > 0.001 ? "text-destructive" : "text-muted-foreground"}`}
-							>
-								Total weight: {totalWeight.toFixed(4)}
-								{Math.abs(totalWeight - 1) > 0.001 && <span className="text-destructive">(must equal 1)</span>}
-							</div>
+							{/* Weight sum indicator — only relevant for the weighted strategy */}
+							{selectionStrategy === "weighted" && (
+								<div
+									className={`flex items-center justify-end gap-2 text-xs font-medium ${Math.abs(totalWeight - 1) > 0.001 ? "text-destructive" : "text-muted-foreground"}`}
+								>
+									Total weight: {totalWeight.toFixed(4)}
+									{Math.abs(totalWeight - 1) > 0.001 && <span className="text-destructive">(must equal 1)</span>}
+								</div>
+							)}
 						</div>
 
 						{/* Fallbacks */}
@@ -602,9 +655,10 @@ interface TargetRowProps {
 	showRemove: boolean;
 	onUpdate: (index: number, field: keyof RoutingTargetFormData, value: string | number) => void;
 	onRemove: (index: number) => void;
+	strategy: SelectionStrategy;
 }
 
-function TargetRow({ target, index, availableProviders, allKeys, showRemove, onUpdate, onRemove }: TargetRowProps) {
+function TargetRow({ target, index, availableProviders, allKeys, showRemove, onUpdate, onRemove, strategy }: TargetRowProps) {
 	const availableKeys = target.provider
 		? allKeys.filter((k) => k.provider === target.provider).map((k) => ({ id: k.key_id, name: k.name }))
 		: [];
@@ -614,22 +668,40 @@ function TargetRow({ target, index, availableProviders, allKeys, showRemove, onU
 			<div className="flex items-center justify-between">
 				<span className="text-muted-foreground text-sm font-medium">Target {index + 1}</span>
 				<div className="flex items-center gap-2">
-					<div className="flex items-center gap-1.5">
-						<Label htmlFor={`routing-target-${index}-weight-input`} className="text-muted-foreground shrink-0 text-xs">
-							Weight
-						</Label>
-						<Input
-							id={`routing-target-${index}-weight-input`}
-							type="number"
-							min={0.001}
-							max={1}
-							step={0.001}
-							value={target.weight}
-							onChange={(e) => onUpdate(index, "weight", parseFloat(e.target.value) || 0)}
-							className="h-8 w-24 text-sm"
-							data-testid={`routing-target-${index}-weight-input`}
-						/>
-					</div>
+					{strategy === "weighted" ? (
+						<div className="flex items-center gap-1.5">
+							<Label htmlFor={`routing-target-${index}-weight-input`} className="text-muted-foreground shrink-0 text-xs">
+								Weight
+							</Label>
+							<Input
+								id={`routing-target-${index}-weight-input`}
+								type="number"
+								min={0.001}
+								max={1}
+								step={0.001}
+								value={target.weight}
+								onChange={(e) => onUpdate(index, "weight", parseFloat(e.target.value) || 0)}
+								className="h-8 w-24 text-sm"
+								data-testid={`routing-target-${index}-weight-input`}
+							/>
+						</div>
+					) : (
+						<div className="flex items-center gap-1.5">
+							<Label htmlFor={`routing-target-${index}-priority-input`} className="text-muted-foreground shrink-0 text-xs">
+								Priority
+							</Label>
+							<Input
+								id={`routing-target-${index}-priority-input`}
+								type="number"
+								step={1}
+								value={target.priority}
+								onChange={(e) => onUpdate(index, "priority", parseInt(e.target.value, 10) || 0)}
+								className="h-8 w-20 text-sm"
+								title="Tie-breaker when two targets have the same predicted cost. Lower wins."
+								data-testid={`routing-target-${index}-priority-input`}
+							/>
+						</div>
+					)}
 					{showRemove && (
 						<Button
 							type="button"

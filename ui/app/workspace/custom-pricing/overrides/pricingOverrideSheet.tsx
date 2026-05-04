@@ -31,6 +31,7 @@ import { ChevronDown, Save, X } from "lucide-react";
 import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
+import { FormulaEditor } from "./formulaEditor";
 import { PricingFieldSelector } from "./pricingFieldSelector";
 
 export const REQUEST_TYPE_GROUPS = [
@@ -259,6 +260,7 @@ export interface FormState {
 	pattern: string;
 	requestTypes: RequestType[];
 	pricingValues: Partial<Record<PricingFieldKey, string>>;
+	formulaCEL: string;
 }
 
 export const defaultFormState: FormState = {
@@ -271,6 +273,7 @@ export const defaultFormState: FormState = {
 	pattern: "",
 	requestTypes: [],
 	pricingValues: {},
+	formulaCEL: "",
 };
 
 export const fieldLabelByKey = Object.fromEntries(PRICING_FIELDS.map((field) => [field.key, field.label])) as Record<
@@ -344,6 +347,7 @@ function toFormState(override: PricingOverride): FormState {
 		pattern: override.pattern,
 		requestTypes: override.request_types ?? [],
 		pricingValues: values,
+		formulaCEL: override.formula_cel ?? "",
 	};
 }
 
@@ -667,13 +671,24 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 			hasErrors = true;
 		}
 
+		const trimmedFormula = data.formulaCEL.trim();
+		const hasFormula = trimmedFormula !== "";
+
+		if (hasFormula && data.requestTypes.length !== 1) {
+			setError("formulaCEL", { message: "Formulas must apply to exactly one request type" });
+			hasErrors = true;
+		}
+
 		if (Object.keys(pricingFieldErrors).length > 0) {
 			setError("pricingValues", { message: "Fix the pricing field errors above" });
 			hasErrors = true;
-		} else {
+		} else if (!hasFormula) {
+			// Numeric-patch overrides require at least one numeric field. When a
+			// formula is set, the formula replaces the calculation entirely so the
+			// numeric panel can stay empty.
 			const { patch } = buildPatchFromForm(data);
 			if (Object.keys(patch).length === 0) {
-				setError("pricingValues", { message: "At least one pricing field must be overridden" });
+				setError("pricingValues", { message: "At least one pricing field must be overridden, or a formula must be provided" });
 				hasErrors = true;
 			}
 		}
@@ -718,6 +733,7 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 			pattern: data.pattern.trim(),
 			request_types: data.requestTypes,
 			patch,
+			formula_cel: hasFormula ? trimmedFormula : undefined,
 		};
 
 		try {
@@ -1058,14 +1074,20 @@ export default function PricingOverrideSheet({ open, onOpenChange, editingOverri
 								)}
 							/>
 
+							<FormulaEditor
+								control={control}
+								selectedRequestTypes={requestTypes}
+								provider={resolvedProviderID}
+								model={watch("pattern")}
+							/>
+
 							<FormField
 								control={control}
 								name="pricingValues"
 								render={({ field }) => (
 									<FormItem>
 										<FormLabel>
-											Pricing fields <span className="text-red-500">*</span>{" "}
-											<span className="text-muted-foreground text-xs font-normal">(USD per unit)</span>
+											Pricing fields <span className="text-muted-foreground text-xs font-normal">(USD per unit, optional when a formula is set)</span>
 										</FormLabel>
 										<PricingFieldSelector
 											key={open ? (editingOverride?.id ?? "new") : "closed"}

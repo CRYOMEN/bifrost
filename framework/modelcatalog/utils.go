@@ -345,6 +345,7 @@ func convertTablePricingOverrideToPricingOverride(override *configstoreTables.Ta
 		Pattern:       override.Pattern,
 		RequestTypes:  override.RequestTypes,
 		Options:       options,
+		FormulaCEL:    override.FormulaCEL,
 	}, nil
 }
 

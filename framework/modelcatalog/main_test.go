@@ -6,6 +6,7 @@ import (
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog/tokenizer"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -21,6 +22,7 @@ func newTestCatalog(modelPool map[schemas.ModelProvider][]string, baseModelIndex
 		modelPool:      modelPool,
 		baseModelIndex: baseModelIndex,
 		pricingData:    make(map[string]configstoreTables.TableModelPricing),
+		tokenizer:      tokenizer.Default(),
 	}
 }
 

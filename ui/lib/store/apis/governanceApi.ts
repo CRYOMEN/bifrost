@@ -26,6 +26,8 @@ import {
 	ProviderGovernance,
 	PricingOverride,
 	RateLimit,
+	TestPricingOverrideFormulaRequest,
+	TestPricingOverrideFormulaResponse,
 	ResetUsageRequest,
 	Team,
 	UpdateBudgetRequest,
@@ -682,6 +684,14 @@ export const governanceApi = baseApi.injectEndpoints({
 			},
 		}),
 
+		testPricingOverrideFormula: builder.mutation<TestPricingOverrideFormulaResponse, TestPricingOverrideFormulaRequest>({
+			query: (data) => ({
+				url: "/governance/pricing-overrides/test-formula",
+				method: "POST",
+				body: data,
+			}),
+		}),
+
 		deletePricingOverride: builder.mutation<{ message: string }, string>({
 			query: (id) => ({
 				url: `/governance/pricing-overrides/${id}`,
@@ -833,6 +843,7 @@ export const {
 	useCreatePricingOverrideMutation,
 	useUpdatePricingOverrideMutation,
 	useDeletePricingOverrideMutation,
+	useTestPricingOverrideFormulaMutation,
 
 	// Provider Governance
 	useGetProviderGovernanceQuery,

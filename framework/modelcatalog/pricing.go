@@ -5,8 +5,10 @@ import (
 	"strings"
 
 	"github.com/bytedance/sonic"
+	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog/formula"
 )
 
 // Default sync interval and config key
@@ -157,6 +159,25 @@ type PricingOptions struct {
 	AnnotationCostPerPage *float64 `json:"annotation_cost_per_page,omitempty"`
 }
 
+// IsEmpty reports whether none of the override fields are set. Used by the
+// override-content validator to distinguish a meaningful patch (at least one
+// numeric override) from a no-op patch that would persist a row matching
+// nothing useful. Marshaling to JSON is the simplest reliable way to tell
+// because every PricingOptions field is `omitempty` and pointer-typed: the
+// JSON for an empty struct is exactly "{}" — anything longer means at least
+// one field carries a value.
+func (po PricingOptions) IsEmpty() bool {
+	data, err := sonic.Marshal(po)
+	if err != nil {
+		// Marshal errors on a struct of pointer fields are extraordinarily
+		// unlikely; if it happens, fail closed and treat the override as
+		// non-empty so the validator does not block a save with a stale "must
+		// include content" error caused by a marshaling bug.
+		return false
+	}
+	return len(data) <= 2 // "{}" or shorter
+}
+
 // serviceTier captures the OpenAI service_tier value from a response.
 // Add new tier flags here as OpenAI introduces them.
 type serviceTier struct {
@@ -294,10 +315,24 @@ func (mc *ModelCatalog) calculateBaseCost(result *schemas.BifrostResponse, scope
 	// Normalize stream request types to their base type for pricing lookup
 	requestType = normalizeStreamRequestType(requestType)
 
-	// Resolve pricing entry with deployment fallback
-	pricing := mc.resolvePricing(provider, originalModelRequested, resolvedModelUsed, requestType, scopes)
+	// Resolve pricing entry with deployment fallback. The match also exposes a
+	// compiled formula program when the resolved override carries a CEL formula.
+	pricing, formulaProgram := mc.resolvePricingMatch(provider, originalModelRequested, resolvedModelUsed, requestType, scopes)
 	if pricing == nil {
 		return 0
+	}
+
+	// Formula path: when the matched override has a compiled formula, evaluate
+	// it instead of routing to the built-in compute function. On evaluation
+	// failure, log a warning and fall through to the numeric path so a broken
+	// formula degrades to the catalog's pricing rather than returning 0.
+	if formulaProgram != nil {
+		vars := buildPostResponseFormulaVars(input, provider, resolvedModelUsed, requestType)
+		cost, err := formula.Eval(formulaProgram, vars)
+		if err == nil {
+			return cost
+		}
+		mc.logger.Warn("formula evaluation failed for model %s provider %s: %v", resolvedModelUsed, provider, err)
 	}
 
 	// Route to the appropriate compute function
@@ -1080,7 +1115,19 @@ func populateOutputImageCount(imageUsage *schemas.ImageUsage, dataLen int) {
 // ---------------------------------------------------------------------------
 
 // resolvePricing resolves the pricing entry for a model, trying deployment as fallback.
+// This is a thin wrapper around resolvePricingMatch that discards the formula
+// program for callers that only need the numeric pricing row.
 func (mc *ModelCatalog) resolvePricing(provider, originalModelRequested, resolvedModelUsed string, requestType schemas.RequestType, scopes PricingLookupScopes) *configstoreTables.TableModelPricing {
+	pricing, _ := mc.resolvePricingMatch(provider, originalModelRequested, resolvedModelUsed, requestType, scopes)
+	return pricing
+}
+
+// resolvePricingMatch resolves the pricing entry and any active formula program
+// for a model, trying the deployment alias as fallback. The returned formula
+// program is non-nil only when the matched pricing override carries a CEL
+// formula; callers should evaluate the formula in lieu of the numeric pricing
+// math when present.
+func (mc *ModelCatalog) resolvePricingMatch(provider, originalModelRequested, resolvedModelUsed string, requestType schemas.RequestType, scopes PricingLookupScopes) (*configstoreTables.TableModelPricing, cel.Program) {
 	if resolvedModelUsed == "" {
 		resolvedModelUsed = originalModelRequested
 	}
@@ -1092,27 +1139,27 @@ func (mc *ModelCatalog) resolvePricing(provider, originalModelRequested, resolve
 
 	base, exists := mc.getBasePricing(resolvedModelUsed, provider, requestType)
 	if exists && base != nil {
-		result, _ := mc.applyPricingOverrides(resolvedModelUsed, requestType, *base, scopes)
-		return &result
+		result, program, _ := mc.applyPricingOverrides(resolvedModelUsed, requestType, *base, scopes)
+		return &result, program
 	}
 
 	mc.logger.Debug("pricing not found for resolved model %s, trying alias %s", resolvedModelUsed, originalModelRequested)
 	base, exists = mc.getBasePricing(originalModelRequested, provider, requestType)
 	if exists && base != nil {
 		// Apply overrides using the resolved model name, not the alias
-		result, _ := mc.applyPricingOverrides(resolvedModelUsed, requestType, *base, scopes)
-		return &result
+		result, program, _ := mc.applyPricingOverrides(resolvedModelUsed, requestType, *base, scopes)
+		return &result, program
 	}
 
 	// No base catalog entry found; still try overrides in case the user defined
 	// override-only pricing for a model not in the built-in catalog.
 	mc.logger.Debug("pricing not found for resolved model %s and provider %s, trying override-only pricing", resolvedModelUsed, provider)
-	result, applied := mc.applyPricingOverrides(resolvedModelUsed, requestType, configstoreTables.TableModelPricing{}, scopes)
+	result, program, applied := mc.applyPricingOverrides(resolvedModelUsed, requestType, configstoreTables.TableModelPricing{}, scopes)
 	if applied {
-		return &result
+		return &result, program
 	}
 	mc.logger.Debug("no pricing found for resolved model %s and provider %s, skipping cost calculation", resolvedModelUsed, provider)
-	return nil
+	return nil, nil
 }
 
 // getBasePricing looks up catalog pricing for the given model, provider, and request type.
