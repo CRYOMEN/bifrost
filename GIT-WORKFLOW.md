@@ -6,6 +6,25 @@ This is a solo-maintainer fork of [maximhq/bifrost](https://github.com/maximhq/b
 
 ---
 
+## Why this topology
+
+The fork at `CRYOMEN/bifrost` (`origin`) is **a full backup, not just a publishing point.** Together with the local working clone and the original `upstream`, we have triple redundancy:
+
+| Copy            | What it holds                                                       |
+|-----------------|---------------------------------------------------------------------|
+| Local clone     | Full history + reflog (~30 days of "undo" for anything you push)   |
+| `origin` (fork) | Mirror of every branch and tag we push — including upstream's tags |
+| `upstream`      | Public source-of-truth for upstream commits and tags                |
+
+Any one copy lost can be reconstructed from the other two. This is why:
+- We **don't** need GitHub-side branch protection rules.
+- We **keep** upstream's tags inside our fork (they're part of the backup).
+- We can be relaxed about local force-pushes — reflog covers honest mistakes.
+
+Treat this as the security model when reading the rest of this document.
+
+---
+
 ## Repo layout
 
 ### Remotes
@@ -36,11 +55,13 @@ Rule of thumb: **`main` is read-only.** It exists to receive `git pull --ff-only
 
 ### Tags
 
-`deploy/YYYY-MM-DD-HHMM` — annotated tags marking snapshots that were deployed to production. Time is in the tag name (24h, no separator) so multiple same-day deploys don't collide. Examples:
+`deploy/YYYY-MM-DD-HHMM` — annotated tags marking snapshots that were deployed to production. Time is in the tag name (24h UTC, no separator) so multiple same-day deploys don't collide. Examples:
 - `deploy/2026-05-05-1430` — first deploy of the day
 - `deploy/2026-05-05-1715` — same-day redeploy after a fix
 
-Tags are **only** created when an actual deploy happens. They are not housekeeping markers.
+Tags are **only** created when an actual deploy happens. They are not housekeeping markers — never tag "just because we merged something" or "as a checkpoint." Wait for the deploy.
+
+**Upstream tags coexist with ours.** `git fetch upstream` brings in upstream's release tags (`v1.5.0-prereleaseN`, `framework/v…`, etc.) and we keep them — they identify upstream releases inside our backup. We deliberately do **not** set `remote.upstream.tagopt = --no-tags`. To list only our deploys: `git tag -l 'deploy/*'`. Never run `git push origin --tags` without thinking — it would mirror upstream's tag set onto the fork (which is fine, just be intentional about it).
 
 ---
 
@@ -166,16 +187,56 @@ Always inspect the auto-resolved hunks before committing — rerere replays your
 
 ---
 
+## Recovery: undoing local mistakes
+
+The triple-redundancy from "Why this topology" gives a real safety net. Common screwups and fixes:
+
+**Accidental force-push to `main-mod` / `feat/*`.** Local reflog still has the old HEAD:
+```bash
+git reflog show main-mod                           # find the old SHA
+git push --force-with-lease origin <old-sha>:main-mod
+```
+Reflog keeps unreachable commits for ~30 days by default. After that, recover from any `feat/*` branches that fed into the lost history (each `feat/*` push captured its tip), or from the most recent `deploy/*` tag.
+
+**Accidental branch deletion on `origin`.** Local branch is intact; just re-push:
+```bash
+git push -u origin <branch>
+```
+
+**Accidental commit on `main`.** `main` is supposed to fast-forward `upstream/main` only. If you committed there, throw the local commits away and resync:
+```bash
+git checkout main
+git reset --hard upstream/main
+git push --force-with-lease origin main          # only OK because main is a mirror
+```
+
+**Wiped `origin/main-mod` history (worst realistic case).** Local clone still has it. `git push --force-with-lease origin main-mod` from a clean local checkout. If both local and origin lost history, reconstruct from `feat/*` branches + the latest `deploy/*` tag.
+
+The "never force-push to `main-mod`" rule below still stands — these recovery paths are for accidents, not for normal workflow.
+
+---
+
 ## Things to NEVER do
 
 - **Never `git push upstream <anything>`.** The push URL is disabled, but don't even try.
 - **Never commit to `main`.** It is a one-way mirror of upstream.
-- **Never force-push to `main-mod` or any deploy tag.** History on shared refs is immutable. Force-push only on private `feat/*` branches that no one else has pulled.
+- **Never force-push to `main-mod` or any deploy tag.** Recovery is possible via reflog (see above), but it's still the wrong move — fix forward with a new commit instead. Force-push only on private `feat/*` branches that no one else has pulled.
 - **Never delete a `deploy/*` tag.** Tags are the only durable record of what was actually shipped. If a tag is wrong, add a new one with a corrected message; don't rewrite.
 - **Never use `git rebase` on `main` or `main-mod`.** Solo or not, rebasing branches that have been pushed creates confusion when you switch machines or re-clone. `--no-ff` merges keep the topology readable.
 - **Never tag a deploy as a planning step.** Tags follow real deploys, not intent.
 - **Never skip hooks (`--no-verify`) or signing flags.** If a hook is failing, fix the underlying issue.
 - **Never use date-only deploy tags** (`deploy/2026-05-05`). Always include `HHMM` so a same-day redeploy doesn't collide.
+
+---
+
+## Things we deliberately don't use (and why)
+
+If a future session is tempted to "harden" the setup, read this first — these were considered and rejected for this project's needs:
+
+- **No GitHub branch protection rules on `main` / `main-mod`.** The triple redundancy (local reflog + fork + upstream) already covers every realistic accident. Branch protection adds friction (blocked emergency pushes, GitHub-UI dependencies) without catching anything that isn't already recoverable. If you ever invite a collaborator, revisit.
+- **No `remote.upstream.tagopt = --no-tags`.** Upstream's release tags are part of the backup the fork provides. They don't collide with `deploy/*` (different prefix) and `git tag -l 'deploy/*'` filters them out of any view.
+- **No CI/CD on this fork.** This is a private working copy; deploys happen out-of-band and are recorded by `deploy/*` tags after the fact.
+- **Default branch on `origin` is whatever GitHub set initially** (probably `main`). Switching it to `main-mod` is purely cosmetic — it changes what visitors see and what `git clone` checks out, but doesn't affect any local workflow. Leave it alone unless there's a specific reason to switch.
 
 ---
 
