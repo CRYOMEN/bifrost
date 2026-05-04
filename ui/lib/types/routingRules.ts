@@ -5,11 +5,14 @@
 
 import { RuleGroupType } from "react-querybuilder";
 
+export type SelectionStrategy = "weighted" | "cheapest";
+
 export interface RoutingTarget {
 	provider?: string;
 	model?: string;
 	key_id?: string;
 	weight: number;
+	priority?: number;
 }
 
 export interface RoutingRule {
@@ -17,6 +20,7 @@ export interface RoutingRule {
 	name: string;
 	description: string;
 	cel_expression: string;
+	selection_strategy?: SelectionStrategy;
 	targets: RoutingTarget[];
 	fallbacks?: string[];
 	scope: "global" | "team" | "customer" | "virtual_key";
@@ -33,6 +37,7 @@ export interface CreateRoutingRuleRequest {
 	name: string;
 	description?: string;
 	cel_expression?: string;
+	selection_strategy?: SelectionStrategy;
 	targets: RoutingTarget[];
 	fallbacks?: string[];
 	scope: string;
@@ -69,6 +74,7 @@ export interface RoutingTargetFormData {
 	model: string;
 	key_id: string;
 	weight: number;
+	priority: number;
 }
 
 export interface RoutingRuleFormData {
@@ -76,6 +82,7 @@ export interface RoutingRuleFormData {
 	name: string;
 	description: string;
 	cel_expression: string;
+	selection_strategy: SelectionStrategy;
 	targets: RoutingTargetFormData[];
 	fallbacks: string[];
 	scope: string;
@@ -106,12 +113,27 @@ export const DEFAULT_ROUTING_TARGET: RoutingTargetFormData = {
 	model: "",
 	key_id: "",
 	weight: 1,
+	priority: 0,
 };
+
+export const SELECTION_STRATEGY_OPTIONS: { value: SelectionStrategy; label: string; description: string }[] = [
+	{
+		value: "weighted",
+		label: "Weighted",
+		description: "Random selection biased by per-target weight (must sum to 1).",
+	},
+	{
+		value: "cheapest",
+		label: "Cheapest",
+		description: "Pick the target with the lowest predicted cost via its pricing-override formula.",
+	},
+];
 
 export const DEFAULT_ROUTING_RULE_FORM_DATA: RoutingRuleFormData = {
 	name: "",
 	description: "",
 	cel_expression: "",
+	selection_strategy: "weighted",
 	targets: [DEFAULT_ROUTING_TARGET],
 	fallbacks: [],
 	scope: RoutingRuleScope.Global,

@@ -25,7 +25,7 @@ import {
 import { useGetAllKeysQuery } from "@/lib/store/apis/providersApi";
 import { PricingOverride, PricingOverrideScopeKind } from "@/lib/types/governance";
 import { useLocation } from "@tanstack/react-router";
-import { ChevronLeft, ChevronRight, Edit, Plus, Search, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Edit, FunctionSquare, Plus, Search, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import PricingOverrideSheet from "./pricingOverrideSheet";
@@ -293,7 +293,21 @@ export default function ScopedPricingOverridesView() {
 							) : (
 								rows.map((row) => (
 									<TableRow key={row.id} className="hover:bg-muted/50 cursor-pointer transition-colors">
-										<TableCell>{row.name || "-"}</TableCell>
+										<TableCell>
+											<div className="flex items-center gap-2">
+												<span>{row.name || "-"}</span>
+												{row.formula_cel && row.formula_cel.trim() !== "" && (
+													<Badge
+														variant="outline"
+														className="gap-1 border-blue-300 bg-blue-50 text-[10px] text-blue-700 dark:border-blue-900 dark:bg-blue-950 dark:text-blue-300"
+														title={`Formula: ${row.formula_cel}`}
+													>
+														<FunctionSquare className="h-3 w-3" />
+														Formula
+													</Badge>
+												)}
+											</div>
+										</TableCell>
 										<TableCell>
 											<Badge variant="secondary">{scopeLabel(row, virtualKeyMap)}</Badge>
 										</TableCell>

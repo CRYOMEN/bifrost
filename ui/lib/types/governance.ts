@@ -472,6 +472,7 @@ export interface PricingOverride {
 	pattern: string;
 	request_types?: RequestType[];
 	pricing_patch: string;
+	formula_cel?: string;
 	config_hash?: string;
 	created_at: string;
 	updated_at: string;
@@ -487,6 +488,7 @@ export interface CreatePricingOverrideRequest {
 	pattern: string;
 	request_types: RequestType[];
 	patch?: PricingOverridePatch;
+	formula_cel?: string;
 }
 
 export interface UpdatePricingOverrideRequest {
@@ -499,6 +501,21 @@ export interface UpdatePricingOverrideRequest {
 	pattern?: string;
 	request_types?: string[];
 	patch?: PricingOverridePatch;
+	// formula_cel: pass `null` to explicitly clear; omit to keep existing value.
+	formula_cel?: string | null;
+}
+
+// TestPricingOverrideFormula: live-preview request/response for the admin UI.
+export interface TestPricingOverrideFormulaRequest {
+	formula: string;
+	request_type?: RequestType;
+	provider?: string;
+	model?: string;
+	variables?: Record<string, unknown>;
+}
+
+export interface TestPricingOverrideFormulaResponse {
+	cost: number;
 }
 
 export interface GetPricingOverridesResponse {
