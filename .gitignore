@@ -108,6 +108,7 @@ npm-debug.log*
 
 # Playwright
 playwright/.cache/
+.playwright-mcp/
 
 # Terraform
 .terraform/
