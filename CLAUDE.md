@@ -4,6 +4,12 @@ Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-s
 
 **Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
 
+## 0. Git workflow — read first
+
+This is a solo-maintainer fork of `maximhq/bifrost`. The git topology is non-default (two remotes, `main` is read-only mirror, work lands on `main-mod` via `feat/*` branches, deploys are tagged `deploy/YYYY-MM-DD-HHMM`).
+
+**Before running any git command beyond `status`/`log`/`diff`, read [GIT-WORKFLOW.md](./GIT-WORKFLOW.md).** It is short and authoritative. Do not improvise on branch names, push targets, or tag formats — the workflow document is the source of truth.
+
 ## 1. Think Before Coding
 
 **Don't assume. Don't hide confusion. Surface tradeoffs.**
