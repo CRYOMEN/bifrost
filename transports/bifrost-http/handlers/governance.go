@@ -20,6 +20,8 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	"github.com/maximhq/bifrost/framework/modelcatalog/formula"
+	"github.com/maximhq/bifrost/framework/routing"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -129,44 +131,49 @@ type UpdateBudgetRequest struct {
 	CalendarAligned *bool    `json:"calendar_aligned,omitempty"` // When switching to true, current usage is reset to 0
 }
 
-// RoutingTarget represents a single weighted routing target within a rule.
-// All fields except Weight are optional; nil means "use the incoming request's value".
-// Weights across all targets in a rule must sum to 1 (e.g. 0.7 + 0.3 = 1.0).
+// RoutingTarget represents a single routing target within a rule. All fields
+// except Weight are optional; nil provider/model means "use the incoming
+// request's value". Under SelectionStrategyWeighted the rule's weights must
+// sum to 1 (e.g. 0.7 + 0.3 = 1.0). Under SelectionStrategyCheapest weights are
+// ignored and Priority breaks cost-ties.
 type RoutingTarget struct {
 	Provider *string `json:"provider,omitempty"` // nil = use incoming provider
 	Model    *string `json:"model,omitempty"`    // nil = use incoming model
 	KeyID    *string `json:"key_id,omitempty"`   // nil = no key pin
-	Weight   float64 `json:"weight"`             // must be > 0; all weights must sum to 1
+	Weight   float64 `json:"weight"`             // weighted strategy: > 0 and sum to 1; cheapest strategy: ignored
+	Priority int     `json:"priority,omitempty"` // cheapest strategy: tie-breaker, lower wins
 }
 
 // CreateRoutingRuleRequest represents the request body for creating a routing rule
 type CreateRoutingRuleRequest struct {
-	Name          string          `json:"name" validate:"required"`
-	Description   string          `json:"description,omitempty"`
-	Enabled       *bool           `json:"enabled,omitempty"`    // nil = use DB default (true)
-	ChainRule     *bool           `json:"chain_rule,omitempty"` // nil = use DB default (false)
-	CelExpression string          `json:"cel_expression"`
-	Targets       []RoutingTarget `json:"targets"` // Required; weights must sum to 1
-	Fallbacks     []string        `json:"fallbacks,omitempty"`
-	Scope         string          `json:"scope,omitempty"` // Defaults to "global" if not provided
-	ScopeID       *string         `json:"scope_id,omitempty"`
-	Query         map[string]any  `json:"query,omitempty"`
-	Priority      int             `json:"priority,omitempty"` // Defaults to 0 if not provided
+	Name              string          `json:"name" validate:"required"`
+	Description       string          `json:"description,omitempty"`
+	Enabled           *bool           `json:"enabled,omitempty"`            // nil = use DB default (true)
+	ChainRule         *bool           `json:"chain_rule,omitempty"`         // nil = use DB default (false)
+	SelectionStrategy *string         `json:"selection_strategy,omitempty"` // nil = "weighted"; "cheapest" enables cost-formula selection
+	CelExpression     string          `json:"cel_expression"`
+	Targets           []RoutingTarget `json:"targets"` // Required; constraints depend on selection_strategy
+	Fallbacks         []string        `json:"fallbacks,omitempty"`
+	Scope             string          `json:"scope,omitempty"` // Defaults to "global" if not provided
+	ScopeID           *string         `json:"scope_id,omitempty"`
+	Query             map[string]any  `json:"query,omitempty"`
+	Priority          int             `json:"priority,omitempty"` // Defaults to 0 if not provided
 }
 
 // UpdateRoutingRuleRequest represents the request body for updating a routing rule
 type UpdateRoutingRuleRequest struct {
-	Name          *string         `json:"name,omitempty"`
-	Description   *string         `json:"description,omitempty"`
-	Enabled       *bool           `json:"enabled,omitempty"`
-	ChainRule     *bool           `json:"chain_rule,omitempty"`
-	CelExpression *string         `json:"cel_expression,omitempty"`
-	Targets       []RoutingTarget `json:"targets,omitempty"` // If provided, replaces all existing targets; weights must sum to 1
-	Fallbacks     []string        `json:"fallbacks,omitempty"`
-	Query         map[string]any  `json:"query,omitempty"`
-	Priority      *int            `json:"priority,omitempty"`
-	Scope         *string         `json:"scope,omitempty"`
-	ScopeID       *string         `json:"scope_id,omitempty"`
+	Name              *string         `json:"name,omitempty"`
+	Description       *string         `json:"description,omitempty"`
+	Enabled           *bool           `json:"enabled,omitempty"`
+	ChainRule         *bool           `json:"chain_rule,omitempty"`
+	SelectionStrategy *string         `json:"selection_strategy,omitempty"`
+	CelExpression     *string         `json:"cel_expression,omitempty"`
+	Targets           []RoutingTarget `json:"targets,omitempty"` // If provided, replaces all existing targets
+	Fallbacks         []string        `json:"fallbacks,omitempty"`
+	Query             map[string]any  `json:"query,omitempty"`
+	Priority          *int            `json:"priority,omitempty"`
+	Scope             *string         `json:"scope,omitempty"`
+	ScopeID           *string         `json:"scope_id,omitempty"`
 }
 
 // CreateRateLimitRequest represents the request body for creating a rate limit using flexible approach
@@ -319,6 +326,7 @@ func (h *GovernanceHandler) RegisterRoutes(r *router.Router, middlewares ...sche
 	// Pricing override operations
 	r.GET("/api/governance/pricing-overrides", lib.ChainMiddlewares(h.getPricingOverrides, middlewares...))
 	r.POST("/api/governance/pricing-overrides", lib.ChainMiddlewares(h.createPricingOverride, middlewares...))
+	r.POST("/api/governance/pricing-overrides/test-formula", lib.ChainMiddlewares(h.testPricingOverrideFormula, middlewares...))
 	r.PUT("/api/governance/pricing-overrides/{id}", lib.ChainMiddlewares(h.updatePricingOverride, middlewares...))
 	r.DELETE("/api/governance/pricing-overrides/{id}", lib.ChainMiddlewares(h.deletePricingOverride, middlewares...))
 
@@ -3032,6 +3040,7 @@ func (h *GovernanceHandler) getRoutingRules(ctx *fasthttp.RequestCtx) {
 		for _, rule := range rules {
 			response = append(response, rule)
 		}
+		normalizeRoutingRulesResponse(response)
 		SendJSON(ctx, map[string]interface{}{
 			"rules":       response,
 			"count":       len(response),
@@ -3084,6 +3093,7 @@ func (h *GovernanceHandler) getRoutingRules(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, 500, "Failed to retrieve routing rules")
 			return
 		}
+		normalizeRoutingRulesResponse(rules)
 		SendJSON(ctx, map[string]interface{}{
 			"rules":       rules,
 			"count":       len(rules),
@@ -3101,6 +3111,7 @@ func (h *GovernanceHandler) getRoutingRules(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, 500, "Failed to retrieve routing rules")
 		return
 	}
+	normalizeRoutingRulesResponse(rules)
 	SendJSON(ctx, map[string]interface{}{
 		"rules":       rules,
 		"count":       len(rules),
@@ -3151,6 +3162,7 @@ func (h *GovernanceHandler) getRoutingRule(ctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	normalizeRoutingRuleResponse(rule)
 	SendJSON(ctx, map[string]interface{}{
 		"rule": rule,
 	})
@@ -3171,12 +3183,23 @@ func (h *GovernanceHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// Selection strategy: nil = legacy weighted; "cheapest" enables formula-driven selection.
+	strategyStr := ""
+	if req.SelectionStrategy != nil {
+		strategyStr = *req.SelectionStrategy
+	}
+	strategy, err := validateSelectionStrategy(strategyStr)
+	if err != nil {
+		SendError(ctx, 400, err.Error())
+		return
+	}
+
 	// Validate targets
 	if len(req.Targets) == 0 {
 		SendError(ctx, 400, "at least one target is required")
 		return
 	}
-	if err := validateRoutingTargets(req.Targets); err != nil {
+	if err := validateRoutingTargets(req.Targets, strategy); err != nil {
 		SendError(ctx, 400, err.Error())
 		return
 	}
@@ -3214,6 +3237,7 @@ func (h *GovernanceHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 			Model:    t.Model,
 			KeyID:    t.KeyID,
 			Weight:   t.Weight,
+			Priority: t.Priority,
 		})
 	}
 
@@ -3228,18 +3252,19 @@ func (h *GovernanceHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 		chainRule = *req.ChainRule
 	}
 	rule := &configstoreTables.TableRoutingRule{
-		ID:              ruleID,
-		Name:            req.Name,
-		Description:     req.Description,
-		Enabled:         enabled,
-		ChainRule:       chainRule,
-		CelExpression:   req.CelExpression,
-		Targets:         targets,
-		Scope:           scope,
-		ScopeID:         req.ScopeID,
-		Priority:        req.Priority,
-		ParsedFallbacks: req.Fallbacks,
-		ParsedQuery:     req.Query,
+		ID:                ruleID,
+		Name:              req.Name,
+		Description:       req.Description,
+		Enabled:           enabled,
+		ChainRule:         chainRule,
+		SelectionStrategy: strategy,
+		CelExpression:     req.CelExpression,
+		Targets:           targets,
+		Scope:             scope,
+		ScopeID:           req.ScopeID,
+		Priority:          req.Priority,
+		ParsedFallbacks:   req.Fallbacks,
+		ParsedQuery:       req.Query,
 	}
 
 	// Create in database
@@ -3254,6 +3279,7 @@ func (h *GovernanceHandler) createRoutingRule(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	normalizeRoutingRuleResponse(rule)
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule created successfully",
 		"rule":    rule,
@@ -3298,12 +3324,25 @@ func (h *GovernanceHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 	if req.CelExpression != nil {
 		rule.CelExpression = *req.CelExpression
 	}
+	// Resolve the effective strategy (existing or incoming) before validating
+	// targets, since target weight rules depend on the strategy.
+	if req.SelectionStrategy != nil {
+		strategy, err := validateSelectionStrategy(*req.SelectionStrategy)
+		if err != nil {
+			SendError(ctx, 400, err.Error())
+			return
+		}
+		rule.SelectionStrategy = strategy
+	}
+	if rule.SelectionStrategy == "" {
+		rule.SelectionStrategy = routing.SelectionStrategyWeighted
+	}
 	if req.Targets != nil {
 		if len(req.Targets) == 0 {
 			SendError(ctx, 400, "at least one routing target is required")
 			return
 		}
-		if err := validateRoutingTargets(req.Targets); err != nil {
+		if err := validateRoutingTargets(req.Targets, rule.SelectionStrategy); err != nil {
 			SendError(ctx, 400, err.Error())
 			return
 		}
@@ -3314,6 +3353,7 @@ func (h *GovernanceHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 				Model:    t.Model,
 				KeyID:    t.KeyID,
 				Weight:   t.Weight,
+				Priority: t.Priority,
 			})
 		}
 		rule.Targets = newTargets
@@ -3363,6 +3403,7 @@ func (h *GovernanceHandler) updateRoutingRule(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	normalizeRoutingRuleResponse(rule)
 	SendJSON(ctx, map[string]interface{}{
 		"message": "Routing rule updated successfully",
 		"rule":    rule,
@@ -3409,6 +3450,7 @@ type CreatePricingOverrideRequest struct {
 	Pattern       string                      `json:"pattern"`
 	RequestTypes  []schemas.RequestType       `json:"request_types,omitempty"`
 	Patch         modelcatalog.PricingOptions `json:"patch,omitempty"`
+	FormulaCEL    *string                     `json:"formula_cel,omitempty"`
 }
 
 // nullableString tracks whether a JSON string field was explicitly present in
@@ -3446,6 +3488,7 @@ type UpdatePricingOverrideRequest struct {
 	Pattern       *string                      `json:"pattern,omitempty"`
 	RequestTypes  []schemas.RequestType        `json:"request_types,omitempty"`
 	Patch         *modelcatalog.PricingOptions `json:"patch,omitempty"`
+	FormulaCEL    nullableString               `json:"formula_cel"`
 }
 
 func (h *GovernanceHandler) getPricingOverrides(ctx *fasthttp.RequestCtx) {
@@ -3563,6 +3606,8 @@ func (h *GovernanceHandler) createPricingOverride(ctx *fasthttp.RequestCtx) {
 		MatchType:     req.MatchType,
 		Pattern:       req.Pattern,
 		RequestTypes:  req.RequestTypes,
+		Options:       req.Patch,
+		FormulaCEL:    req.FormulaCEL,
 	}
 	if err := shape.IsValid(); err != nil {
 		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
@@ -3587,6 +3632,7 @@ func (h *GovernanceHandler) createPricingOverride(ctx *fasthttp.RequestCtx) {
 		Pattern:          strings.TrimSpace(req.Pattern),
 		RequestTypes:     req.RequestTypes,
 		PricingPatchJSON: string(patchJSON),
+		FormulaCEL:       normalizeOptionalString(req.FormulaCEL),
 		ConfigHash:       "",
 		CreatedAt:        now,
 		UpdatedAt:        now,
@@ -3629,6 +3675,14 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	}
 
 	// Merge request fields onto the existing record; omitted fields keep their current values.
+	// Options carry the existing patch (decoded from PricingPatchJSON) so the
+	// "must have formula or patch" invariant in IsValid sees the post-merge
+	// state. Decoding errors are non-fatal — they degrade to an empty patch
+	// and IsValid will reject if the merged shape ends up with no content.
+	var existingPatch modelcatalog.PricingOptions
+	if existing.PricingPatchJSON != "" {
+		_ = sonic.Unmarshal([]byte(existing.PricingPatchJSON), &existingPatch)
+	}
 	merged := modelcatalog.PricingOverride{
 		ScopeKind:     modelcatalog.ScopeKind(existing.ScopeKind),
 		VirtualKeyID:  existing.VirtualKeyID,
@@ -3637,6 +3691,11 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 		MatchType:     modelcatalog.MatchType(existing.MatchType),
 		Pattern:       existing.Pattern,
 		RequestTypes:  existing.RequestTypes,
+		Options:       existingPatch,
+		FormulaCEL:    existing.FormulaCEL,
+	}
+	if req.Patch != nil {
+		merged.Options = *req.Patch
 	}
 	if req.ScopeKind != nil {
 		merged.ScopeKind = *req.ScopeKind
@@ -3663,6 +3722,9 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 	}
 	if req.RequestTypes != nil {
 		merged.RequestTypes = req.RequestTypes
+	}
+	if req.FormulaCEL.Set {
+		merged.FormulaCEL = req.FormulaCEL.Value
 	}
 
 	if err := merged.IsValid(); err != nil {
@@ -3702,6 +3764,7 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 		Pattern:          strings.TrimSpace(merged.Pattern),
 		RequestTypes:     merged.RequestTypes,
 		PricingPatchJSON: pricingPatchJSON,
+		FormulaCEL:       normalizeOptionalString(merged.FormulaCEL),
 		ConfigHash:       existing.ConfigHash,
 		CreatedAt:        existing.CreatedAt,
 		UpdatedAt:        time.Now(),
@@ -3722,6 +3785,102 @@ func (h *GovernanceHandler) updatePricingOverride(ctx *fasthttp.RequestCtx) {
 		"message":          "Pricing override updated successfully",
 		"pricing_override": override,
 	})
+}
+
+// TestPricingOverrideFormulaRequest is the request payload for the live-preview
+// endpoint used by the UI to validate and evaluate formulas before saving an
+// override. RequestType is optional but recommended — it is passed to the
+// formula as the "request_type" string so users can author tier-specific
+// formulas and verify them in context. Variables map to the CEL environment
+// declared in framework/modelcatalog/formula; missing variables are treated
+// as their zero value by the runtime.
+type TestPricingOverrideFormulaRequest struct {
+	Formula     string             `json:"formula"`
+	RequestType schemas.RequestType `json:"request_type,omitempty"`
+	Provider    string             `json:"provider,omitempty"`
+	Model       string             `json:"model,omitempty"`
+	Variables   map[string]any     `json:"variables,omitempty"`
+}
+
+// TestPricingOverrideFormulaResponse is the success response shape. On
+// failure the handler returns a standard error response via SendError so
+// the UI surfaces the same diagnostic the save path would produce.
+type TestPricingOverrideFormulaResponse struct {
+	Cost float64 `json:"cost"`
+}
+
+// testPricingOverrideFormula validates a formula and evaluates it against the
+// supplied variables. It is the live-preview endpoint for the admin UI.
+//
+// Behavior:
+//   - Empty formula → 400 "formula is required"
+//   - Compile failure (syntax / unknown variable / non-numeric output) → 400
+//   - Eval failure (e.g. CEL runtime error) → 400 with the wrapped reason
+//   - Success → 200 with the computed cost
+//
+// The supplied variables are passed verbatim (after a small normalization for
+// numeric literals) so authors can experiment with edge cases. Variables not
+// declared in the formula CEL environment are silently ignored by the runtime.
+func (h *GovernanceHandler) testPricingOverrideFormula(ctx *fasthttp.RequestCtx) {
+	var req TestPricingOverrideFormulaRequest
+	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid JSON")
+		return
+	}
+
+	if strings.TrimSpace(req.Formula) == "" {
+		SendError(ctx, fasthttp.StatusBadRequest, "formula is required")
+		return
+	}
+
+	program, err := formula.Compile(req.Formula)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+
+	vars := buildTestFormulaVars(req)
+	cost, err := formula.Eval(program, vars)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+
+	// JSON cannot encode Inf/NaN, so a formula that produces those (typically
+	// from division by zero or 0/0) must be reported as a 400 instead of
+	// crashing the encoder with a 500. Surface a hint pointing at the most
+	// common cause so authors can guard against it (math.max / explicit zero
+	// check).
+	if math.IsInf(cost, 0) || math.IsNaN(cost) {
+		SendError(ctx, fasthttp.StatusBadRequest,
+			"formula produced a non-finite result (likely division by zero); guard against zero variables, e.g. math.max(1.0, prompt_tokens)")
+		return
+	}
+
+	SendJSON(ctx, TestPricingOverrideFormulaResponse{Cost: cost})
+}
+
+// buildTestFormulaVars seeds the CEL environment's variables with their zero
+// values and overlays the user-supplied test inputs on top. CEL fails at eval
+// time if the formula references a declared variable that is missing from
+// the map ("no such attribute"), so the defaults pre-populate every variable
+// the environment knows about. Numeric values arriving as JSON-decoded
+// float64 are passed through as-is; integers supplied by clients that prefer
+// JSON int (rare in browser fetches) are promoted to float64 to match the
+// CEL environment's declared types.
+func buildTestFormulaVars(req TestPricingOverrideFormulaRequest) map[string]any {
+	vars := formula.DefaultVars(req.Model, req.Provider, string(req.RequestType))
+	for k, v := range req.Variables {
+		switch t := v.(type) {
+		case int:
+			vars[k] = float64(t)
+		case int64:
+			vars[k] = float64(t)
+		default:
+			vars[k] = v
+		}
+	}
+	return vars
 }
 
 func (h *GovernanceHandler) deletePricingOverride(ctx *fasthttp.RequestCtx) {
@@ -3782,10 +3941,11 @@ func validateRoutingScope(scope string) error {
 	return nil
 }
 
-// validateRoutingTargets checks that all weights are positive, that no two
-// targets share the same (provider, model, key_id) identity, and that all
-// weights sum to 1.
-func validateRoutingTargets(targets []RoutingTarget) error {
+// validateRoutingTargets enforces target constraints. Weighted strategy:
+// non-negative weights summing to 1. Cheapest strategy: weights ignored, no
+// sum check. Both strategies share the duplicate-identity and key-id-without-
+// provider rules.
+func validateRoutingTargets(targets []RoutingTarget, strategy string) error {
 	seen := make(map[string]struct{}, len(targets))
 	total := 0.0
 	for _, t := range targets {
@@ -3817,10 +3977,51 @@ func validateRoutingTargets(targets []RoutingTarget) error {
 
 		total += t.Weight
 	}
+	if strategy == routing.SelectionStrategyCheapest {
+		// Weights and their sum are meaningless for the cheapest strategy.
+		return nil
+	}
 	if math.Abs(total-1.0) > 0.001 {
 		return fmt.Errorf("target weights must sum to 1, got %.4f", total)
 	}
 	return nil
+}
+
+// validateSelectionStrategy returns the canonical strategy or an error for
+// unknown values. Empty string is treated as the legacy "weighted" default.
+func validateSelectionStrategy(s string) (string, error) {
+	switch s {
+	case "", routing.SelectionStrategyWeighted:
+		return routing.SelectionStrategyWeighted, nil
+	case routing.SelectionStrategyCheapest:
+		return routing.SelectionStrategyCheapest, nil
+	}
+	return "", fmt.Errorf("invalid selection_strategy %q: must be %q or %q", s, routing.SelectionStrategyWeighted, routing.SelectionStrategyCheapest)
+}
+
+// normalizeRoutingRuleResponse zeroes out target weights when the rule's
+// strategy ignores them. Cheapest selection drives target choice via pricing
+// formulas, so the persistence layer's default:1 on the weight column is
+// noise in the API response — clear it before clients read confusing values.
+// The DB row is left untouched; only the response copy is mutated.
+func normalizeRoutingRuleResponse(rule *configstoreTables.TableRoutingRule) {
+	if rule == nil || rule.SelectionStrategy != routing.SelectionStrategyCheapest {
+		return
+	}
+	cleared := make([]configstoreTables.TableRoutingTarget, len(rule.Targets))
+	copy(cleared, rule.Targets)
+	for i := range cleared {
+		cleared[i].Weight = 0
+	}
+	rule.Targets = cleared
+}
+
+// normalizeRoutingRulesResponse applies normalizeRoutingRuleResponse to every
+// rule in the slice in place. Used by list endpoints.
+func normalizeRoutingRulesResponse(rules []configstoreTables.TableRoutingRule) {
+	for i := range rules {
+		normalizeRoutingRuleResponse(&rules[i])
+	}
 }
 
 // validateRoutingFallbacks ensures each fallback parses to a non-empty known provider via
