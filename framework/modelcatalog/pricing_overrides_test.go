@@ -498,10 +498,122 @@ func TestApplyScopedPricingOverrides_ScopePrecedence(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			patched, applied := mc.applyPricingOverrides("gpt-5-nano", schemas.ChatCompletionRequest, base, tc.scopes)
+			patched, _, applied := mc.applyPricingOverrides("gpt-5-nano", schemas.ChatCompletionRequest, base, tc.scopes)
 			require.True(t, applied)
 			require.NotNil(t, patched.InputCostPerToken)
 			assert.Equal(t, tc.expected, *patched.InputCostPerToken)
 		})
 	}
+}
+
+func TestPricingOverride_IsValid_FormulaAcceptsValidExpression(t *testing.T) {
+	formula := "prompt_tokens * 0.0000025 + completion_tokens * 0.00001"
+	o := PricingOverride{
+		ScopeKind:    ScopeKindGlobal,
+		MatchType:    MatchTypeExact,
+		Pattern:      "gpt-4o",
+		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+		FormulaCEL:   &formula,
+	}
+	require.NoError(t, o.IsValid())
+}
+
+func TestPricingOverride_IsValid_FormulaRequiresExactlyOneRequestType(t *testing.T) {
+	formula := "prompt_tokens * 0.0000025"
+	o := PricingOverride{
+		ScopeKind: ScopeKindGlobal,
+		MatchType: MatchTypeExact,
+		Pattern:   "gpt-4o",
+		RequestTypes: []schemas.RequestType{
+			schemas.ChatCompletionRequest,
+			schemas.EmbeddingRequest,
+		},
+		FormulaCEL: &formula,
+	}
+	err := o.IsValid()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "formula_cel requires exactly one request_type")
+}
+
+func TestPricingOverride_IsValid_FormulaRejectsBooleanOutput(t *testing.T) {
+	formula := "prompt_tokens > 100.0"
+	o := PricingOverride{
+		ScopeKind:    ScopeKindGlobal,
+		MatchType:    MatchTypeExact,
+		Pattern:      "gpt-4o",
+		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+		FormulaCEL:   &formula,
+	}
+	require.Error(t, o.IsValid())
+}
+
+func TestPricingOverride_IsValid_FormulaRejectsSyntaxError(t *testing.T) {
+	formula := "prompt_tokens *"
+	o := PricingOverride{
+		ScopeKind:    ScopeKindGlobal,
+		MatchType:    MatchTypeExact,
+		Pattern:      "gpt-4o",
+		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+		FormulaCEL:   &formula,
+	}
+	require.Error(t, o.IsValid())
+}
+
+func TestPricingOverride_IsValid_RejectsOverrideWithNoFormulaAndNoOptions(t *testing.T) {
+	// Empty override (no formula, no patch) would persist a row that never
+	// produces a useful pricing match; reject it up front.
+	o := PricingOverride{
+		ScopeKind:    ScopeKindGlobal,
+		MatchType:    MatchTypeExact,
+		Pattern:      "gpt-4o",
+		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+	}
+	err := o.IsValid()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must include either a formula_cel or at least one pricing field")
+}
+
+func TestPricingOverride_IsValid_AcceptsOverrideWithFormulaOnly(t *testing.T) {
+	formula := "0.5"
+	o := PricingOverride{
+		ScopeKind:    ScopeKindGlobal,
+		MatchType:    MatchTypeExact,
+		Pattern:      "gpt-4o",
+		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+		FormulaCEL:   &formula,
+	}
+	require.NoError(t, o.IsValid())
+}
+
+func TestPricingOverride_IsValid_AcceptsOverrideWithOptionsOnly(t *testing.T) {
+	rate := 0.001
+	o := PricingOverride{
+		ScopeKind:    ScopeKindGlobal,
+		MatchType:    MatchTypeExact,
+		Pattern:      "gpt-4o",
+		RequestTypes: []schemas.RequestType{schemas.ChatCompletionRequest},
+		Options:      PricingOptions{InputCostPerToken: &rate},
+	}
+	require.NoError(t, o.IsValid())
+}
+
+func TestPricingOverride_IsValid_EmptyFormulaIgnoredWithMultipleRequestTypes(t *testing.T) {
+	// Empty/whitespace formula must be treated as "no formula", so multiple
+	// request types remain valid for the override (back-compat with overrides
+	// that only carry numeric patches). Options is set so the new
+	// "must have content" check does not interfere with this scenario.
+	empty := "   "
+	rate := 0.001
+	o := PricingOverride{
+		ScopeKind: ScopeKindGlobal,
+		MatchType: MatchTypeExact,
+		Pattern:   "gpt-4o",
+		RequestTypes: []schemas.RequestType{
+			schemas.ChatCompletionRequest,
+			schemas.EmbeddingRequest,
+		},
+		FormulaCEL: &empty,
+		Options:    PricingOptions{InputCostPerToken: &rate},
+	}
+	require.NoError(t, o.IsValid())
 }

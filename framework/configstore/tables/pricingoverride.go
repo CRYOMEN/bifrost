@@ -21,6 +21,7 @@ type TablePricingOverride struct {
 	Pattern          string    `gorm:"type:varchar(255);not null" json:"pattern"`
 	RequestTypesJSON string    `gorm:"type:text" json:"-"`
 	PricingPatchJSON string    `gorm:"type:text" json:"pricing_patch,omitempty"`
+	FormulaCEL       *string   `gorm:"type:text;default:null;column:formula_cel" json:"formula_cel,omitempty"`
 	ConfigHash       string    `gorm:"type:varchar(255);null" json:"config_hash,omitempty"`
 	CreatedAt        time.Time `gorm:"index;not null" json:"created_at"`
 	UpdatedAt        time.Time `gorm:"index;not null" json:"updated_at"`

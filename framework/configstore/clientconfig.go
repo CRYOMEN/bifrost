@@ -1046,6 +1046,7 @@ type routingTargetHashPayload struct {
 	Model    string  `json:"model"`
 	KeyID    string  `json:"key_id"`
 	Weight   float64 `json:"weight"`
+	Priority int     `json:"priority"`
 }
 
 // derefStr returns the dereferenced value of s, or "" if s is nil.
@@ -1083,8 +1084,8 @@ func GenerateRoutingRuleHash(r tables.TableRoutingRule) (string, error) {
 	targets := make([]tables.TableRoutingTarget, len(r.Targets))
 	copy(targets, r.Targets)
 	sort.Slice(targets, func(i, j int) bool {
-		pi := routingTargetHashPayload{Provider: derefStr(targets[i].Provider), Model: derefStr(targets[i].Model), KeyID: derefStr(targets[i].KeyID), Weight: targets[i].Weight}
-		pj := routingTargetHashPayload{Provider: derefStr(targets[j].Provider), Model: derefStr(targets[j].Model), KeyID: derefStr(targets[j].KeyID), Weight: targets[j].Weight}
+		pi := routingTargetHashPayload{Provider: derefStr(targets[i].Provider), Model: derefStr(targets[i].Model), KeyID: derefStr(targets[i].KeyID), Weight: targets[i].Weight, Priority: targets[i].Priority}
+		pj := routingTargetHashPayload{Provider: derefStr(targets[j].Provider), Model: derefStr(targets[j].Model), KeyID: derefStr(targets[j].KeyID), Weight: targets[j].Weight, Priority: targets[j].Priority}
 		di, err := sonic.Marshal(pi)
 		if err != nil {
 			return false
@@ -1096,7 +1097,7 @@ func GenerateRoutingRuleHash(r tables.TableRoutingRule) (string, error) {
 		return string(di) < string(dj)
 	})
 	for _, t := range targets {
-		payload := routingTargetHashPayload{Provider: derefStr(t.Provider), Model: derefStr(t.Model), KeyID: derefStr(t.KeyID), Weight: t.Weight}
+		payload := routingTargetHashPayload{Provider: derefStr(t.Provider), Model: derefStr(t.Model), KeyID: derefStr(t.KeyID), Weight: t.Weight, Priority: t.Priority}
 		data, err := sonic.Marshal(payload)
 		if err != nil {
 			return "", err
@@ -1149,6 +1150,9 @@ func GenerateRoutingRuleHash(r tables.TableRoutingRule) (string, error) {
 	// Hash Priority
 	hash.Write([]byte(strconv.Itoa(r.Priority)))
 
+	// Hash SelectionStrategy
+	hash.Write([]byte(r.SelectionStrategy))
+
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
@@ -1166,6 +1170,7 @@ func GeneratePricingOverrideHash(p tables.TablePricingOverride) (string, error) 
 	hash.Write([]byte(p.Pattern))
 	hash.Write([]byte(p.RequestTypesJSON))
 	hash.Write([]byte(p.PricingPatchJSON))
+	hash.Write([]byte(derefStr(p.FormulaCEL)))
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 

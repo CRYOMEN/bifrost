@@ -6,9 +6,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/cel-go/cel"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/modelcatalog/formula"
 )
 
 // PricingLookupScopes carries the runtime identifiers used to resolve scoped
@@ -73,6 +75,11 @@ type PricingOverride struct {
 	Pattern       string                `json:"pattern"`
 	RequestTypes  []schemas.RequestType `json:"request_types,omitempty"`
 	Options       PricingOptions        `json:"options"`
+	// FormulaCEL, when non-nil and non-empty, is a CEL expression that fully
+	// replaces the cost calculation for matching requests. Mutually compatible
+	// with Options (the override may carry both numeric patches and a formula),
+	// but the formula takes precedence when both are present.
+	FormulaCEL *string `json:"formula_cel,omitempty"`
 }
 
 // customPricingEntry is a single flattened override ready for lookup.
@@ -86,6 +93,11 @@ type customPricingEntry struct {
 	wildcard      bool
 	requestModes  map[string]struct{} // always non-nil for valid overrides
 	options       PricingOptions
+	// formulaSource is the original CEL source for diagnostics; formulaProgram
+	// is the eagerly-compiled program used by the cost calculator. Both are
+	// nil/empty when the override carries no formula.
+	formulaSource  string
+	formulaProgram cel.Program
 }
 
 // customPricingData is the in-memory lookup structure for pricing overrides.
@@ -95,10 +107,20 @@ type customPricingData struct {
 	wildcard []customPricingEntry
 }
 
+// customPricingMatch is the result of resolving an override for a request.
+// Options carries the numeric patch fields; FormulaProgram (when non-nil)
+// supersedes Options at cost calculation time.
+type customPricingMatch struct {
+	Options        *PricingOptions
+	FormulaProgram cel.Program
+	FormulaSource  string
+}
+
 // IsValid validates the shared pricing override contract before persistence or runtime use.
 //
 // Input:  override — the PricingOverride to validate (receiver).
-// Output: error — non-nil if any scope, pattern, or request-type constraint is violated.
+// Output: error — non-nil if any scope, pattern, request-type, formula, or
+// content constraint is violated.
 func (override *PricingOverride) IsValid() error {
 	if err := override.validateScopeKind(); err != nil {
 		return err
@@ -106,7 +128,44 @@ func (override *PricingOverride) IsValid() error {
 	if err := override.validatePattern(); err != nil {
 		return err
 	}
-	return override.validateRequestTypes()
+	if err := override.validateRequestTypes(); err != nil {
+		return err
+	}
+	if err := override.validateFormula(); err != nil {
+		return err
+	}
+	return override.validateHasContent()
+}
+
+// validateHasContent rejects overrides that have neither a formula nor any
+// numeric pricing fields set. An empty override would persist a row that
+// never matches anything meaningful at lookup time, silently letting admins
+// believe they configured pricing when they didn't. The frontend already
+// blocks this case; this check closes the gap for direct API callers.
+func (override *PricingOverride) validateHasContent() error {
+	hasFormula := override.FormulaCEL != nil && strings.TrimSpace(*override.FormulaCEL) != ""
+	if hasFormula {
+		return nil
+	}
+	if override.Options.IsEmpty() {
+		return fmt.Errorf("pricing override must include either a formula_cel or at least one pricing field")
+	}
+	return nil
+}
+
+// validateFormula checks that, when FormulaCEL is set, it compiles to a
+// numeric-output CEL program and the override applies to exactly one request
+// type. The single-request-type rule exists because the variable set used by
+// a formula differs by request type (e.g. duration_seconds for video vs
+// prompt_tokens for chat) — one expression cannot meaningfully cover both.
+func (override *PricingOverride) validateFormula() error {
+	if override.FormulaCEL == nil || strings.TrimSpace(*override.FormulaCEL) == "" {
+		return nil
+	}
+	if len(override.RequestTypes) != 1 {
+		return fmt.Errorf("formula_cel requires exactly one request_type, got %d", len(override.RequestTypes))
+	}
+	return formula.Validate(*override.FormulaCEL)
 }
 
 // validateScopeKind validates the scope identifiers required by override.ScopeKind.
@@ -246,23 +305,33 @@ func (e *customPricingEntry) matchesMode(mode string) bool {
 //	mode   — normalized request type string (e.g. "chat", "embedding").
 //	scopes — runtime governance identifiers used to narrow the scope search.
 //
-// Output: *PricingOptions — pointer to the first matching override's options, or nil if none match.
-func (c *customPricingData) resolve(model, mode string, scopes PricingLookupScopes) *PricingOptions {
+// Output: *customPricingMatch — match carrying numeric Options and (when set)
+// the override's compiled formula program; nil if no override matches.
+func (c *customPricingData) resolve(model, mode string, scopes PricingLookupScopes) *customPricingMatch {
 	for _, scopeKind := range scopePriorityOrder(scopes) {
 		for i := range c.exact[model] {
 			e := &c.exact[model][i]
 			if e.scopeKind == scopeKind && e.matchesScope(scopes) && e.matchesMode(mode) {
-				return &e.options
+				return entryToMatch(e)
 			}
 		}
 		for i := range c.wildcard {
 			e := &c.wildcard[i]
 			if e.scopeKind == scopeKind && e.matchesScope(scopes) && strings.HasPrefix(model, e.pattern) && e.matchesMode(mode) {
-				return &e.options
+				return entryToMatch(e)
 			}
 		}
 	}
 	return nil
+}
+
+// entryToMatch projects a customPricingEntry into the resolver's return shape.
+func entryToMatch(e *customPricingEntry) *customPricingMatch {
+	return &customPricingMatch{
+		Options:        &e.options,
+		FormulaProgram: e.formulaProgram,
+		FormulaSource:  e.formulaSource,
+	}
 }
 
 // scopePriorityOrder returns scope kinds in most-specific-first order,
@@ -295,6 +364,13 @@ func scopePriorityOrder(scopes PricingLookupScopes) []ScopeKind {
 //
 // Input:  overrides — slice of validated PricingOverride records loaded from the config store.
 // Output: *customPricingData — ready-to-query structure with exact and wildcard indexes populated.
+//
+// Formulas attached to overrides are compiled eagerly here. Compile failure on
+// a single override does not abort the build: the failing override is skipped
+// (not registered in the lookup tables) so a stale or malformed formula cannot
+// take down the cost calculator. Validation at admin-write time should already
+// have caught these, so a failure here is logged via the catalog's logger by
+// callers that hold one (resolve happens after build, no logger here).
 func buildCustomPricingData(overrides []PricingOverride) *customPricingData {
 	data := &customPricingData{
 		exact: make(map[string][]customPricingEntry, len(overrides)),
@@ -317,6 +393,16 @@ func buildCustomPricingData(overrides []PricingOverride) *customPricingData {
 		entry.requestModes = make(map[string]struct{}, len(o.RequestTypes))
 		for _, rt := range o.RequestTypes {
 			entry.requestModes[normalizeRequestType(rt)] = struct{}{}
+		}
+		if o.FormulaCEL != nil && strings.TrimSpace(*o.FormulaCEL) != "" {
+			program, err := formula.Compile(*o.FormulaCEL)
+			if err != nil {
+				// Skip overrides whose formula no longer compiles. Validation
+				// at write-time should make this unreachable in practice.
+				continue
+			}
+			entry.formulaSource = strings.TrimSpace(*o.FormulaCEL)
+			entry.formulaProgram = program
 		}
 		pattern := strings.TrimSpace(o.Pattern)
 		switch o.MatchType {
@@ -349,25 +435,33 @@ func buildCustomPricingData(overrides []PricingOverride) *customPricingData {
 //	scopes      — runtime governance identifiers used to narrow the override scope.
 //
 // Output: TableModelPricing — patched pricing row, or pricing unchanged if no override matches.
+// cel.Program — the override's compiled formula program, or nil when the override
+// carries no formula. When non-nil, callers should evaluate the formula in lieu
+// of the numeric pricing math.
 // bool — true when an override was applied, false otherwise.
-func (mc *ModelCatalog) applyPricingOverrides(model string, requestType schemas.RequestType, pricing configstoreTables.TableModelPricing, scopes PricingLookupScopes) (configstoreTables.TableModelPricing, bool) {
+func (mc *ModelCatalog) applyPricingOverrides(model string, requestType schemas.RequestType, pricing configstoreTables.TableModelPricing, scopes PricingLookupScopes) (configstoreTables.TableModelPricing, cel.Program, bool) {
 	mc.overridesMu.RLock()
 	custom := mc.customPricing
 	mc.overridesMu.RUnlock()
 
 	if custom == nil {
-		return pricing, false
+		return pricing, nil, false
 	}
 
 	mode := normalizeRequestType(requestType)
 	if mode == "unknown" {
-		return pricing, false
+		return pricing, nil, false
 	}
 
-	if patch := custom.resolve(model, mode, scopes); patch != nil {
-		return patchPricing(pricing, *patch), true
+	match := custom.resolve(model, mode, scopes)
+	if match == nil {
+		return pricing, nil, false
 	}
-	return pricing, false
+	patched := pricing
+	if match.Options != nil {
+		patched = patchPricing(pricing, *match.Options)
+	}
+	return patched, match.FormulaProgram, true
 }
 
 // patchPricing applies override values onto a copy of the base pricing row.
