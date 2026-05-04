@@ -155,6 +155,7 @@
               "providers/performance",
               "providers/custom-providers",
               "providers/custom-pricing",
+              "providers/pricing-formulas",
               "providers/request-options"
             ]
           },

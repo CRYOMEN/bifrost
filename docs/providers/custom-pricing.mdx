@@ -14,6 +14,10 @@ Bifrost computes request costs using a built-in pricing catalog that is automati
 - **Request type filtering** — restrict an override to one or more specific operations (chat, embeddings, image generation, etc.); at least one request type is required
 - **Hierarchical resolution** — the most-specific matching override always wins; broader scopes act as fallbacks
 
+<Tip>
+Need pricing that depends on request shape — per-resolution video tiers, per-reference premiums, service-tier multipliers? See [Pricing Formulas](./pricing-formulas) for authoring CEL expressions that compute cost from request-time variables.
+</Tip>
+
 ---
 
 ## Pricing data source
@@ -417,6 +421,7 @@ Use a global override to add pricing for a model not yet in the built-in catalog
 
 ## Next steps
 
+- **[Pricing Formulas](./pricing-formulas)** — CEL formulas for cost calculation when flat numeric rates aren't expressive enough
 - **[Virtual Keys](../features/governance/virtual-keys)** — Attach virtual-key-scoped overrides to virtual keys for per-customer pricing
 - **[Budget and Limits](../features/governance/budget-and-limits)** — Understand how costs are tracked against budgets
 - **[Model Catalog](../architecture/framework/model-catalog)** — Deep dive into how pricing resolution and cost calculation work internally

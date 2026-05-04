@@ -1,0 +1,399 @@
+---
+title: "Pricing Formulas"
+description: "Author CEL formulas to compute request costs from request-time variables — replacing or augmenting Bifrost's built-in numeric pricing."
+icon: "function"
+---
+
+## Overview
+
+When numeric pricing fields aren't enough — non-linear tiers, custom premiums, multimodal request structures with variable reference counts — attach a CEL formula to a [pricing override](./custom-pricing). The formula evaluates against request-time variables and returns the cost in USD.
+
+**When to use a formula:**
+- Per-resolution tiers in video models (e.g. Seedance: $0.10/sec at 480p, $0.20/sec at 1080p)
+- Reference-count premiums (per-image, per-video, per-audio in multimodal video generation)
+- Service-tier multipliers (priority vs flex)
+- Anything that doesn't fit the flat numeric `pricing_patch` shape
+
+**When numeric fields are enough:** simple per-token or per-second pricing for chat, embedding, audio. Stick with [Custom Pricing](./custom-pricing) — formulas are an opt-in.
+
+---
+
+## How it works
+
+The formula is a [Common Expression Language](https://github.com/google/cel-spec) expression that evaluates to a numeric value (double or int). Bifrost provides a fixed set of typed variables describing the request (tokens, resolution, service tier, etc.), and you compose them with arithmetic and conditionals.
+
+```mermaid
+graph LR
+    R[Request] --> E[Extract variables]
+    E --> T{Tokenize prompt}
+    T -->|OpenAI family| TT[tiktoken]
+    T -->|Other| FB[chars/4]
+    TT --> V[Variables map]
+    FB --> V
+    V --> CEL{Formula CEL}
+    CEL --> C[Cost USD]
+```
+
+The formula path is consulted in two places:
+
+1. **Pre-request** — when a routing rule uses `selection_strategy: "cheapest"`, the formula evaluates with values extracted from the request body to predict cost across candidate providers. See [Cost-Based Selection](../features/governance/routing#cost-based-selection).
+2. **Post-response** — at billing time, the same formula evaluates with values extracted from the provider response (real `usage.prompt_tokens` and friends). It replaces the numeric `pricing_patch` calculation.
+
+Same formula, two contexts. Variables are populated from whichever side is available.
+
+---
+
+## Setting a formula
+
+A formula is a field on a `PricingOverride` — set `formula_cel` alongside (or instead of) numeric `pricing_patch` fields.
+
+<Tabs group="config-method">
+<Tab title="Web UI">
+
+1. Navigate to **Models** → **Pricing Overrides** in the sidebar
+2. Create or edit an override
+3. Select **exactly one** Request type
+4. Paste your CEL expression in the **Formula** field
+5. Use the **Test variables** panel to dry-run the formula against representative inputs
+6. Click **Test formula** to see the predicted cost or compile error
+7. Save
+
+![Pricing Override Formula Editor](../media/ui-pricing-formula-input.png)
+
+![Live Preview Result](../media/ui-pricing-formula-test-result.png)
+
+</Tab>
+<Tab title="API">
+
+```bash
+curl -X POST http://localhost:8080/api/governance/pricing-overrides \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Seedance per-resolution",
+    "scope_kind": "provider",
+    "provider_id": "byteplus",
+    "match_type": "exact",
+    "pattern": "seedance-2.0",
+    "request_types": ["video_generation"],
+    "formula_cel": "resolution == \"1080p\" ? duration_seconds * 0.20 : resolution == \"720p\" ? duration_seconds * 0.15 : duration_seconds * 0.10"
+  }'
+```
+
+**Response:**
+```json
+{
+  "message": "Pricing override created successfully",
+  "pricing_override": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "name": "Seedance per-resolution",
+    "scope_kind": "provider",
+    "provider_id": "byteplus",
+    "match_type": "exact",
+    "pattern": "seedance-2.0",
+    "request_types": ["video_generation"],
+    "formula_cel": "resolution == \"1080p\" ? duration_seconds * 0.20 : resolution == \"720p\" ? duration_seconds * 0.15 : duration_seconds * 0.10",
+    "created_at": "2026-05-04T10:00:00Z",
+    "updated_at": "2026-05-04T10:00:00Z"
+  }
+}
+```
+
+</Tab>
+<Tab title="config.json">
+
+```json
+{
+  "governance": {
+    "pricing_overrides": [
+      {
+        "id": "seedance-tiered",
+        "name": "Seedance per-resolution",
+        "scope_kind": "provider",
+        "provider_id": "byteplus",
+        "match_type": "exact",
+        "pattern": "seedance-2.0",
+        "request_types": ["video_generation"],
+        "formula_cel": "resolution == \"1080p\" ? duration_seconds * 0.20 : resolution == \"720p\" ? duration_seconds * 0.15 : duration_seconds * 0.10"
+      }
+    ]
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `formula_cel` | string | No | CEL expression returning a numeric cost in USD. When set, replaces the `pricing_patch` calculation. Requires `request_types` to contain exactly one entry. |
+
+</Tab>
+</Tabs>
+
+<Note>
+A formula may coexist with a `pricing_patch`, but the formula always wins at evaluation time. If formula evaluation fails (e.g. division by zero), Bifrost logs a warning and falls back to the numeric path so cost is never silently zero.
+</Note>
+
+---
+
+## CEL syntax primer
+
+CEL is Google's expression language — same engine used in Kubernetes admission controllers and Envoy. Key rules for formula authoring:
+
+- **Result type:** double (preferred) or int. Boolean / string / list / map outputs are rejected at compile time.
+- **Operators:** `+`, `-`, `*`, `/`, `%`, comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), `&&`, `||`, `!`, ternary `cond ? a : b`.
+- **Numeric mixing:** CEL does NOT auto-promote int to double. Write decimal literals as `5.0`, not `5`, when mixing with double variables.
+- **String comparison:** `service_tier == "priority"`.
+- **Functions:** `math.max(a, b)`, `math.min(a, b)`.
+- **No comments inside formulas** — CEL is a single expression; keep formulas one line (or wrap with whitespace as needed).
+
+```
+// Linear chat pricing
+prompt_tokens * 0.000003 + completion_tokens * 0.000015
+
+// Tier by service_tier
+service_tier == "priority"
+  ? prompt_tokens * 0.000005 + completion_tokens * 0.000025
+  : prompt_tokens * 0.000003 + completion_tokens * 0.000015
+
+// Minimum charge floor
+math.max(0.001, prompt_tokens * 0.0000025)
+```
+
+---
+
+## Variables reference
+
+All numeric variables are typed `double`; string variables are typed `string`; boolean variables are typed `bool`. Variables not relevant to the current request type read as zero / empty — your formula can safely reference any variable; it just won't contribute meaningfully if the request doesn't supply it.
+
+### Universal (all request types)
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `model` | string | Resolved model name (after deployment alias / provider-prefix stripping). |
+| `provider` | string | Provider name (e.g. `openai`, `byteplus`). |
+| `request_type` | string | Normalized request type (e.g. `chat_completion`, `video_generation`). |
+
+### Text — chat / responses / embedding / rerank / text completion
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `prompt_tokens` | double | Input token count. Pre-request: estimated via tokenizer. Post-response: from provider usage. |
+| `completion_tokens` | double | Output tokens. Pre-request: `max_completion_tokens` (worst case). Post-response: actual. |
+| `cached_read_tokens` | double | Tokens read from prompt cache (post-response only — request shape doesn't expose this). |
+| `cached_write_tokens` | double | Tokens written to prompt cache (post-response only). |
+| `total_tokens` | double | Total tokens (prompt + completion). |
+| `service_tier` | string | `default` / `priority` / `flex` / empty. |
+| `reasoning_effort` | string | `low` / `medium` / `high` / empty. Available pre-request and post-response. |
+| `num_search_queries` | double | Number of search queries the model performed (post-response only). |
+
+### Image — image generation / edit / variation
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `image_count` | double | Number of generated images. |
+| `image_width` | double | Image width in pixels (parsed from `size` field). |
+| `image_height` | double | Image height in pixels. |
+| `image_quality` | string | `low` / `medium` / `high` / `auto` / empty. |
+| `image_input_tokens` | double | Token count for input images (vision-input models). |
+| `image_output_tokens` | double | Token count for generated images (token-priced models like GPT-Image-1.5). |
+
+### Audio — speech (TTS) / transcription
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `audio_seconds` | double | Audio duration in seconds. Pre-request: only available if client supplies it. Post-response: from provider usage. |
+| `audio_input_chars` | double | Input character count (TTS char-priced models like ElevenLabs / OpenAI TTS). |
+| `audio_input_tokens` | double | Input audio tokens (multimodal models). |
+| `audio_output_tokens` | double | Output audio tokens. |
+
+### Video — video generation
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `video_seconds` | double | Output video duration in seconds. |
+| `duration_seconds` | double | Same as `video_seconds`, kept for clarity in formula authoring. |
+| `resolution` | string | `480p` / `720p` / `1080p` or size string (`1280x720`). |
+| `ratio` | string | Aspect ratio (`16:9`, `9:16`, ...). |
+| `generate_audio` | bool | Whether the output includes synced audio (Seedance 2.0). |
+| `num_reference_images` | double | Count of reference images in multimodal video generation. |
+| `num_reference_videos` | double | Count of reference videos. |
+| `total_reference_video_seconds` | double | Combined duration of all reference videos. |
+| `num_reference_audios` | double | Count of reference audio clips. |
+| `total_reference_audio_seconds` | double | Combined duration of all reference audio. |
+
+### OCR
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `pages_processed` | double | Number of pages OCR'd. Pre-request: from explicit `pages` array if supplied. Post-response: from provider usage. |
+| `is_annotated` | bool | Whether the OCR job included document annotation. |
+
+---
+
+## Token estimation
+
+For `prompt_tokens` to be meaningful **before** the request reaches the provider, Bifrost tokenizes the prompt locally. The estimator is a composite — tiktoken when the model maps to a known OpenAI encoding, chars/4 fallback otherwise:
+
+| Model family | Tokenizer | Approx accuracy |
+|--------------|-----------|-----------------|
+| `gpt-4o*`, `gpt-5*`, `o1/o3/o4*`, `chatgpt-4o*` | tiktoken `o200k_base` | ~99% |
+| `gpt-4*`, `gpt-3.5*`, `text-embedding-*`, `ada/babbage/curie/davinci-*` | tiktoken `cl100k_base` | ~99% |
+| Anthropic, Gemini, Bedrock, others | rune count / 4 | ±20% (English), worse for CJK |
+
+The chars/4 fallback is intentionally conservative — it ensures the cost-routing path always has a number to work with. For exact tokenization on non-OpenAI providers, the abstraction is open: add an `Estimator` implementation under `framework/modelcatalog/tokenizer/` and wire it into `Default()`.
+
+<Note>
+The tiktoken vocabulary is bundled at compile time via the offline BPE loader — Bifrost makes **no network calls** to load encodings. Startup is deterministic.
+</Note>
+
+---
+
+## Live preview API
+
+The live-preview endpoint is what the Web UI uses to dry-run formulas. It's also useful for scripted validation in your own tooling.
+
+```bash
+curl -X POST http://localhost:8080/api/governance/pricing-overrides/test-formula \
+  -H "Content-Type: application/json" \
+  -d '{
+    "formula": "duration_seconds * 0.15 + num_reference_images * 0.05",
+    "request_type": "video_generation",
+    "provider": "byteplus",
+    "model": "seedance-2.0",
+    "variables": {
+      "duration_seconds": 10,
+      "num_reference_images": 3
+    }
+  }'
+```
+
+**Success response (200):**
+```json
+{
+  "cost": 1.65
+}
+```
+
+**Error responses (400):**
+
+| Error | Cause |
+|-------|-------|
+| `formula is required` | Empty or whitespace-only formula. |
+| `formula compile error: <details>` | Syntax error, undeclared variable, or wrong output type. |
+| `formula must evaluate to a numeric value (double or int), got <type>` | Formula returned a bool / string / list / map. |
+| `formula evaluation error: <details>` | Runtime failure during eval (rare — typically division by zero with mixed int/double). |
+
+The endpoint compiles and caches programs by FNV-64 hash of the source, so repeated calls for the same formula are sub-microsecond.
+
+---
+
+## Validation rules
+
+When `formula_cel` is set on a pricing override:
+
+- The formula MUST compile under the formula CEL environment (catches syntax errors, undeclared variables, wrong output type).
+- `request_types` MUST contain **exactly one** entry. Different request types use different variable sets, so a single formula cannot meaningfully cover both.
+
+If validation fails on save, the API returns 400 with the compile error message. The Web UI surfaces the same error inline next to the Formula field.
+
+---
+
+## Examples
+
+### Linear chat pricing
+
+```
+prompt_tokens * 0.000003 + completion_tokens * 0.000015
+```
+GPT-4o-style: $3 per 1M input tokens, $15 per 1M output tokens.
+
+### Service-tier multiplier
+
+```
+service_tier == "priority"
+  ? prompt_tokens * 0.000005 + completion_tokens * 0.000025
+  : prompt_tokens * 0.000003 + completion_tokens * 0.000015
+```
+Priority tier 1.67× more expensive on both input and output.
+
+### Cache-aware chat
+
+```
+(prompt_tokens - cached_read_tokens) * 0.000003
+  + cached_read_tokens * 0.0000003
+  + completion_tokens * 0.000015
+```
+Cached input tokens billed at 1/10th rate (Anthropic / OpenAI prompt caching). Pre-request `cached_read_tokens` is always 0 — this formula is meaningful only at billing time.
+
+### Seedance per-resolution video
+
+```
+resolution == "1080p" ? duration_seconds * 0.20 :
+resolution == "720p"  ? duration_seconds * 0.15 :
+duration_seconds * 0.10
+```
+
+### Seedance multimodal premium
+
+```
+duration_seconds * 0.15
+  + num_reference_images * 0.05
+  + num_reference_videos * 0.20
+  + num_reference_audios * 0.02
+  + (generate_audio ? duration_seconds * 0.05 : 0.0)
+```
+Per-second base cost plus per-reference premiums plus audio surcharge.
+
+### Image per-megapixel (FLUX-style)
+
+```
+image_count * (image_width * image_height / 1000000.0) * 0.025
+```
+Linear in pixel count.
+
+### Image quality-tiered (DALL-E-style)
+
+```
+image_quality == "high" ? 0.12 :
+image_quality == "medium" ? 0.08 :
+0.04
+```
+
+### Embedding per-million tokens
+
+```
+prompt_tokens * 0.0000001
+```
+
+### OCR per-page with annotation surcharge
+
+```
+pages_processed * 0.001 + (is_annotated ? pages_processed * 0.0005 : 0.0)
+```
+
+### Minimum charge floor
+
+```
+math.max(0.005, prompt_tokens * 0.0000025 + completion_tokens * 0.00001)
+```
+Charge at least $0.005 per request even for very short prompts.
+
+---
+
+## Caveats
+
+<Warning>
+**Token counts are estimates, not authoritative billing inputs.** The pre-request path uses local tokenization (tiktoken or chars/4 heuristic) which approximates but may not match the provider's exact billing. Authoritative cost calculation always uses the real `usage` reported in the provider response — that's what gets persisted to logs and budgets. Formulas exist primarily for **routing decisions**, not as a replacement for provider-reported usage in financial reporting.
+</Warning>
+
+- **Failure mode is graceful.** If a formula errors at evaluation, Bifrost logs a warning and falls back to the numeric `pricing_patch` calculation. Cost is never silently zero from a formula failure unless the override has no numeric patch either.
+- **No mixing of request types.** A single formula must target exactly one `request_type`. Need cost formulas for chat AND embedding? Create two overrides.
+- **Pre-request `cached_*_tokens` are zero.** The request body doesn't expose cached token counts — those only appear in the response. Pre-request formulas should price on the worst case (no cache hit).
+- **`completion_tokens` pre-request equals `max_completion_tokens`.** Worst-case bound. Real billing uses the actual completion length.
+
+---
+
+## Next steps
+
+- **[Custom Pricing](./custom-pricing)** — Numeric `pricing_patch` overrides for simple flat / linear pricing
+- **[Routing Rules — Cost-Based Selection](../features/governance/routing#cost-based-selection)** — Use formulas to drive cheapest-provider selection across multiple providers
+- **[Virtual Keys](../features/governance/virtual-keys)** — Scope formulas to specific virtual keys for per-customer pricing
+- **[Budget and Limits](../features/governance/budget-and-limits)** — How costs flow into budgets after evaluation
