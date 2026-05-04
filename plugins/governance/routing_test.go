@@ -195,7 +195,7 @@ func TestEvaluateRoutingRules_NilContext(t *testing.T) {
 	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{}, nil)
 	require.NoError(t, err)
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	_, err = engine.EvaluateRoutingRules(schemas.NewBifrostContext(context.Background(), time.Now()), nil)
@@ -208,7 +208,7 @@ func TestEvaluateRoutingRules_NoRulesMatch(t *testing.T) {
 	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{}, nil)
 	require.NoError(t, err)
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	ctx := &RoutingContext{
@@ -229,7 +229,7 @@ func TestEvaluateRoutingRules_GlobalRuleMatches(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Create a global routing rule
@@ -280,7 +280,7 @@ func TestEvaluateRoutingRules_MultiTargetDeterministicWithPinnedKey(t *testing.T
 	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{}, nil)
 	require.NoError(t, err)
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
@@ -349,7 +349,7 @@ func TestEvaluateRoutingRules_ScopePrecedence(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Create global rule
@@ -413,7 +413,7 @@ func TestEvaluateRoutingRules_PriorityOrdering(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Low precedence rule (evaluated second): higher priority number
@@ -486,7 +486,7 @@ func TestResolveRoutingWithFallback_RuleMatches(t *testing.T) {
 		QueryParams: map[string]string{},
 	}
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	decision, err := resolveRoutingWithFallback(bgCtx, ctx, engine)
@@ -509,7 +509,7 @@ func TestResolveRoutingWithFallback_NoMatch(t *testing.T) {
 		QueryParams: map[string]string{},
 	}
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	decision, err := resolveRoutingWithFallback(schemas.NewBifrostContext(context.Background(), time.Now()), ctx, engine)
@@ -528,7 +528,7 @@ func TestEvaluateRoutingRules_DisabledRulesIgnored(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Create disabled rule
@@ -580,7 +580,7 @@ func TestEvaluateRoutingRules_ComplexExpression(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	rule := &configstoreTables.TableRoutingRule{
@@ -624,7 +624,7 @@ func TestEvaluateRoutingRules_NilVirtualKey(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	rule := &configstoreTables.TableRoutingRule{
@@ -660,7 +660,7 @@ func TestEvaluateRoutingRules_MissingHeaderGracefully(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Create a rule that checks for a header that may not be present
@@ -705,7 +705,7 @@ func TestEvaluateRoutingRules_ChainRuleReEvaluation(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Rule A: matches gpt-4o → routes to gpt-4-turbo, chain_rule=true so re-evaluation continues.
@@ -763,7 +763,7 @@ func TestEvaluateRoutingRules_TerminalRuleStopsChain(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Rule A: matches gpt-4o → routes to gpt-4-turbo, terminal (chain_rule=false).
@@ -820,7 +820,7 @@ func TestEvaluateRoutingRules_SelfLoopContinuesToNextRule(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	// Rule A: matches gpt-4o, chain_rule=true but resolves back to openai/gpt-4o (self-loop).
@@ -878,7 +878,7 @@ func TestEvaluateRoutingRules_SelfLoopAloneTerminates(t *testing.T) {
 	require.NoError(t, err)
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(10), nil)
 	require.NoError(t, err)
 
 	ruleA := &configstoreTables.TableRoutingRule{
@@ -920,7 +920,7 @@ func TestEvaluateRoutingRules_MaxDepthCutoff(t *testing.T) {
 	bgCtx := schemas.NewBifrostContext(context.Background(), time.Now())
 
 	// Use maxDepth=2: steps 0 and 1 are allowed; step 2 is cut off before any rule is evaluated.
-	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(2))
+	engine, err := NewRoutingEngine(store, NewMockLogger(), schemas.Ptr(2), nil)
 	require.NoError(t, err)
 
 	// Rule A: gpt-4o → gpt-4-turbo, chain continues.
